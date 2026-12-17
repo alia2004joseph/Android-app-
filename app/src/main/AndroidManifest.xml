@@ -1,0 +1,76 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!--
+      PLAY PROTECT & PRIVACY GUARANTEE:
+      Alia NEVER requests INTERNET permission. We explicitly remove it here
+      with tools:node="remove" so third-party AAR manifest mergers (such as
+      Picovoice Porcupine) cannot silently inject INTERNET into the final APK.
+    -->
+    <uses-permission
+        android:name="android.permission.INTERNET"
+        tools:node="remove" />
+
+    <!-- Asked ONLY on first open with explanation: "Alia needs mic to listen for Hey Alia offline." -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Required for background listening notification & Android 14+ mic foreground service -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Asked ONLY when user says "Call [contact]" -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+
+    <!-- Asked ONLY when user sets an alarm -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+    <!-- Opened by Step 1 of Battery Setup screen (Unrestricted / Don't optimize) -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Android 11+ (API 30) package visibility for launching WhatsApp, YouTube, Camera, and Clock -->
+    <queries>
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <package android:name="com.google.android.youtube" />
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SET_ALARM" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Alia"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Alia">
+
+        <!-- Single Activity UI built in Jetpack Compose -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          Always-on wake-word Foreground Service.
+          Uses START_STICKY, NO screen wakelock, and stops cleanly if notification is swiped away.
+        -->
+        <service
+            android:name=".service.AliaListeningService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+    </application>
+</manifest>

@@ -1,0 +1,296 @@
+package com.alia.assistant.service
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.alia.assistant.MainActivity
+import com.alia.assistant.intent.LocalIntentMatcher
+import com.alia.assistant.voice.VoskCommandRecognizer
+import com.alia.assistant.voice.WakeWordEngine
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+enum class ListeningPhase {
+    WAKE_LISTENING,
+    COMMAND_WINDOW,
+    STOPPED
+}
+
+object AliaServiceState {
+    sealed class PendingPermission {
+        data class ContactsAndCall(val originalTranscript: String) : PendingPermission()
+        data class ExactAlarm(val originalTranscript: String) : PendingPermission()
+    }
+
+    data class State(
+        val isServiceRunning: Boolean = false,
+        val stoppedByNotificationSwipe: Boolean = false,
+        val phase: ListeningPhase = ListeningPhase.STOPPED,
+        val commandSecondsLeft: Int = 0,
+        val lastHeardText: String = "",
+        val lastResponseText: String = "",
+        val pendingPermissionPrompt: PendingPermission? = null
+    )
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    fun updateState(transform: (State) -> State) {
+        _state.update(transform)
+    }
+
+    fun requestContactsAndCallPermission(transcript: String) {
+        _state.update { it.copy(pendingPermissionPrompt = PendingPermission.ContactsAndCall(transcript)) }
+    }
+
+    fun requestExactAlarmPermission(transcript: String) {
+        _state.update { it.copy(pendingPermissionPrompt = PendingPermission.ExactAlarm(transcript)) }
+    }
+
+    fun clearPendingPermission() {
+        _state.update { it.copy(pendingPermissionPrompt = null) }
+    }
+}
+
+/**
+ * Foreground service that keeps "Hey Alia" wake-word detection active even when the screen is off.
+ *
+ * BATTERY & PLAY PROTECT DESIGN:
+ * - Uses START_STICKY so Android restarts the service if reclaimed under memory pressure.
+ * - Does NOT acquire any screen wakelock—lets the phone sleep normally.
+ * - Runs low-CPU Porcupine wake-word detection continuously (~2-5% battery/day).
+ * - Only runs full offline Vosk speech recognition for 5 seconds after wake word, then sleeps again.
+ * - Attaches a deleteIntent so swiping away the notification cleanly stops background listening.
+ */
+class AliaListeningService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var wakeWordEngine: WakeWordEngine
+    private lateinit var voskRecognizer: VoskCommandRecognizer
+    private var commandWindowJob: Job? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        wakeWordEngine = WakeWordEngine(
+            context = applicationContext,
+            onWakeWordTriggered = { onWakeWordDetected() }
+        )
+        voskRecognizer = VoskCommandRecognizer(applicationContext)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP_BY_SWIPE -> {
+                AliaServiceState.updateState {
+                    it.copy(
+                        isServiceRunning = false,
+                        stoppedByNotificationSwipe = true,
+                        phase = ListeningPhase.STOPPED,
+                        commandSecondsLeft = 0
+                    )
+                }
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_TEST_WAKE_WORD -> {
+                ensureForegroundStarted()
+                onWakeWordDetected()
+                return START_STICKY
+            }
+        }
+
+        // Guard Android 14+ foregroundServiceType="microphone" requirement:
+        // RECORD_AUDIO must already be granted before calling startForeground().
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasMic) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        ensureForegroundStarted()
+        startWakeWordLoop()
+        return START_STICKY
+    }
+
+    private fun ensureForegroundStarted() {
+        val notification = buildNotification("Alia is listening... Tap to open")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startWakeWordLoop() {
+        AliaServiceState.updateState {
+            it.copy(
+                isServiceRunning = true,
+                stoppedByNotificationSwipe = false,
+                phase = ListeningPhase.WAKE_LISTENING
+            )
+        }
+        wakeWordEngine.start()
+    }
+
+    /**
+     * PLACEHOLDER / HOOK FOR PORCUPINE WAKE WORD ("Hey Alia"):
+     * Called automatically by WakeWordEngine when Porcupine detects "Hey Alia",
+     * OR called manually when the user taps "Test Alia".
+     *
+     * Important for Tecno/Infinix/Itel MediaTek chipsets:
+     * We explicitly stop Porcupine first so hardware AudioRecord is released before
+     * Vosk opens the 5-second command microphone stream.
+     */
+    fun onWakeWordDetected() {
+        if (commandWindowJob?.isActive == true) return
+
+        commandWindowJob = serviceScope.launch {
+            // 1. Release Porcupine mic handle so budget phones don't fail AudioRecord init
+            wakeWordEngine.stop()
+            delay(80L)
+
+            AliaServiceState.updateState {
+                it.copy(
+                    phase = ListeningPhase.COMMAND_WINDOW,
+                    commandSecondsLeft = 5,
+                    lastHeardText = "Listening...",
+                    lastResponseText = ""
+                )
+            }
+
+            // 2. Countdown UI timer alongside 5-second offline Vosk recognition
+            val countdownJob = launch {
+                for (sec in 5 downTo 1) {
+                    AliaServiceState.updateState { it.copy(commandSecondsLeft = sec) }
+                    delay(1000L)
+                }
+            }
+
+            // 3. Run full offline recognition for at most 5,000ms, then sleep again
+            val heardTranscript = voskRecognizer.listenOnceFor5Seconds()
+            countdownJob.cancel()
+
+            if (!heardTranscript.isNullOrBlank()) {
+                val reply = LocalIntentMatcher.executeCommand(applicationContext, heardTranscript)
+                AliaServiceState.updateState {
+                    it.copy(
+                        lastHeardText = heardTranscript,
+                        lastResponseText = reply
+                    )
+                }
+            } else {
+                AliaServiceState.updateState {
+                    it.copy(
+                        lastHeardText = "No command heard",
+                        lastResponseText = "Returning to low-power standby."
+                    )
+                }
+            }
+
+            // 4. Resume low-power wake-word loop
+            delay(100L)
+            startWakeWordLoop()
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        // When user swipes away notification on Android 13/14+, stop listening and explain in UI
+        val swipeDeleteIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AliaListeningService::class.java).apply { action = ACTION_STOP_BY_SWIPE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Alia Offline Assistant")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openIntent)
+            .setDeleteIntent(swipeDeleteIntent)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Alia Offline Listening",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps Hey Alia wake-word detection active offline"
+                setShowBadge(false)
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    override fun onDestroy() {
+        commandWindowJob?.cancel()
+        voskRecognizer.release()
+        wakeWordEngine.release()
+        serviceScope.cancel()
+        AliaServiceState.updateState {
+            it.copy(isServiceRunning = false, phase = ListeningPhase.STOPPED, commandSecondsLeft = 0)
+        }
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val CHANNEL_ID = "alia_listening_channel"
+        private const val NOTIFICATION_ID = 1001
+        private const val ACTION_STOP_BY_SWIPE = "com.alia.assistant.STOP_BY_SWIPE"
+        private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
+
+        fun start(context: Context) {
+            val intent = Intent(context, AliaListeningService::class.java)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun triggerTestWakeWord(context: Context) {
+            val intent = Intent(context, AliaListeningService::class.java).apply {
+                action = ACTION_TEST_WAKE_WORD
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+}
