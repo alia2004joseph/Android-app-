@@ -8,6 +8,8 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
 
     steps:
       - name: Checkout repository
@@ -59,3 +61,16 @@ jobs:
         with:
           name: alia-android-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+          compression-level: 0
+
+      - name: Publish Direct APK Download (No ZIP)
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk Alia-Offline-Assistant.apk
+          if ! gh release view latest >/dev/null 2>&1; then
+            gh release create latest Alia-Offline-Assistant.apk --title "Alia Offline Assistant APK" --notes "Tap Alia-Offline-Assistant.apk below to install directly on Android (no ZIP extraction needed)."
+          else
+            gh release upload latest Alia-Offline-Assistant.apk --clobber
+          fi
