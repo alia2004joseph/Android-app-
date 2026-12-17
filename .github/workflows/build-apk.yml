@@ -21,20 +21,20 @@ jobs:
 
       - name: Download Sherpa-ONNX AAR & Offline Voice Models
         run: |
+          set -e
           mkdir -p app/libs app/src/main/assets
-          curl -sSL -o app/libs/sherpa-onnx-2.0.4.aar             https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
+          curl -fsSL -o app/libs/sherpa-onnx-2.0.4.aar "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar"
 
-          curl -sSL -o kws-model.tar.bz2             https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2
-          tar -xf kws-model.tar.bz2 -C app/src/main/assets/
-          rm -f kws-model.tar.bz2
+          curl -fsSL -o kws-model.tar.bz2 "https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2"
+          python3 -c "import tarfile; tarfile.open('kws-model.tar.bz2','r:bz2').extractall('app/src/main/assets/')"
+          rm -rf kws-model.tar.bz2 app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/test_wavs
 
-          python3 -m pip install --quiet sherpa-onnx sentencepiece
-          printf "HEY ALIA :1.5 #0.25\n" > keywords_raw.txt
-          sherpa-onnx-cli text2token             --tokens-type bpe             --bpe-model app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/bpe.model             --tokens app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/tokens.txt             keywords_raw.txt             app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/keywords.txt
-          rm -f keywords_raw.txt
+          python3 -m pip install --quiet sentencepiece
+          python3 -c "import sentencepiece as spm; sp=spm.SentencePieceProcessor(model_file='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/bpe.model'); toks=' '.join(sp.encode('HEY ALIA', out_type=str)); open('app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/keywords.txt','w').write(f'{toks} :1.5 #0.25 @HEY ALIA\n')"
 
-          curl -sSL -o vosk-model.zip             https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          curl -fsSL -o vosk-model.zip "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
           unzip -q vosk-model.zip -d vosk-tmp
+          rm -rf app/src/main/assets/model-en-us
           mv vosk-tmp/vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
           echo "alia-vosk-small-en-us-0.15" > app/src/main/assets/model-en-us/uuid
           rm -rf vosk-model.zip vosk-tmp
