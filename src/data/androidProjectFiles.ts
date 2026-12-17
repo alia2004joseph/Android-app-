@@ -1718,7 +1718,9 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
-            signingConfig = signingConfigs.getByName("release")
+            if (keystoreProps.containsKey("storeFile")) {
+                signingConfig = signingConfigs.getByName("release")
+            }
         }
     }
 
@@ -1758,6 +1760,125 @@ dependencies {
     // 100% offline Vosk speech recognizer for the 5-second command window
     implementation("com.alphacephei:vosk-android:0.3.47")
 }
+`,
+  },
+  {
+    path: 'app/src/main/res/values/themes.xml',
+    name: 'themes.xml',
+    category: 'manifest',
+    language: 'xml',
+    summary: 'Dark obsidian Material theme referenced by AndroidManifest.xml (@style/Theme.Alia).',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.Alia" parent="android:Theme.Material.NoActionBar">
+        <item name="android:statusBarColor">#0E091A</item>
+        <item name="android:navigationBarColor">#171128</item>
+    </style>
+</resources>
+`,
+  },
+  {
+    path: 'app/src/main/res/values/colors.xml',
+    name: 'colors.xml',
+    category: 'manifest',
+    language: 'xml',
+    summary: 'Launcher icon obsidian purple background color.',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="ic_launcher_background">#171128</color>
+</resources>
+`,
+  },
+  {
+    path: 'app/src/main/res/drawable/ic_launcher_foreground.xml',
+    name: 'ic_launcher_foreground.xml',
+    category: 'manifest',
+    language: 'xml',
+    summary: 'Vector microphone launcher foreground icon for API 26+.',
+    content: `<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#A78BFA"
+        android:pathData="M54,32c-4.42,0 -8,3.58 -8,8v14c0,4.42 3.58,8 8,8s8,-3.58 8,-8V40c0,-4.42 -3.58,-8 -8,-8z" />
+    <path
+        android:fillColor="#F3F0FF"
+        android:pathData="M67,54c0,7.18 -5.82,13 -13,13s-13,-5.82 -13,-13h-4c0,8.72 6.56,15.91 15,16.89V78h4v-7.11c8.44,-0.98 15,-8.17 15,-16.89h-4z" />
+</vector>
+`,
+  },
+  {
+    path: 'app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml',
+    name: 'ic_launcher.xml',
+    category: 'manifest',
+    language: 'xml',
+    summary: 'Adaptive launcher icon definition (API 26+).',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+    <background android:drawable="@color/ic_launcher_background" />
+    <foreground android:drawable="@drawable/ic_launcher_foreground" />
+</adaptive-icon>
+`,
+  },
+  {
+    path: 'gradle/wrapper/gradle-wrapper.properties',
+    name: 'gradle-wrapper.properties',
+    category: 'gradle',
+    language: 'properties',
+    summary: 'Pins Gradle 8.7 for Android Studio and GitHub Actions.',
+    content: `distributionBase=GRADLE_USER_HOME
+distributionPath=wrapper/dists
+distributionUrl=https\\://services.gradle.org/distributions/gradle-8.7-bin.zip
+zipStoreBase=GRADLE_USER_HOME
+zipStorePath=wrapper/dists
+`,
+  },
+  {
+    path: '.github/workflows/build-apk.yml',
+    name: 'build-apk.yml',
+    category: 'gradle',
+    language: 'properties',
+    summary: 'GitHub Actions workflow to build the Alia Android APK automatically in the cloud.',
+    content: `name: Build Alia Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Write local.properties
+        run: |
+          echo "PICOVOICE_ACCESS_KEY=\${{ secrets.PICOVOICE_ACCESS_KEY }}" > local.properties
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: alia-android-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
 `,
   },
   {
@@ -1850,8 +1971,8 @@ keyPassword=CHANGE_ME
   - \`READ_CONTACTS\` + \`CALL_PHONE\` are requested only when saying \`"Call [contact]"\`.
   - \`SCHEDULE_EXACT_ALARM\` is requested only when setting an alarm.
 
-## Before Building in Android Studio
-1. Copy \`local.properties.example\` to \`local.properties\` and set \`PICOVOICE_ACCESS_KEY\`.
+## Before Building in Android Studio or GitHub Actions
+1. Copy \`local.properties.example\` to \`local.properties\` and set \`PICOVOICE_ACCESS_KEY\` (or add \`PICOVOICE_ACCESS_KEY\` as a GitHub Actions Repository Secret).
 2. Download your \`hey_alia_android.ppn\` wake-word file from Picovoice Console and place it at \`app/src/main/assets/hey_alia_android.ppn\`.
 3. Download \`vosk-model-small-en-us-0.15\` and place its contents inside \`app/src/main/assets/model-en-us/\`.
 4. Copy \`keystore.properties.example\` to \`keystore.properties\` and generate a release keystore (\`keytool -genkeypair ...\`) so Google Play Protect recognizes your signed release APK.
