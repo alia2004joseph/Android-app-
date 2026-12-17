@@ -51,6 +51,10 @@ android {
         compose = true
     }
 
+    androidResources {
+        noCompress += listOf("onnx", "model", "bpe")
+    }
+
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.14"
     }
@@ -77,7 +81,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     // 100% open-source offline Sherpa-ONNX KWS AAR (placed in app/libs/ by CI or locally)
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
 
     // 100% offline Vosk speech recognizer for the 5-second command window
     implementation("com.alphacephei:vosk-android:0.3.47")

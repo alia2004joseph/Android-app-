@@ -1805,6 +1805,10 @@ android {
         compose = true
     }
 
+    androidResources {
+        noCompress += listOf("onnx", "model", "bpe")
+    }
+
     composeOptions {
         kotlinCompilerExtensionVersion = "1.5.14"
     }
@@ -1831,7 +1835,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
     // 100% open-source offline Sherpa-ONNX KWS AAR (placed in app/libs/ by CI or locally)
-    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
+    implementation(files("libs/sherpa-onnx-2.0.4.aar"))
 
     // 100% offline Vosk speech recognizer for the 5-second command window
     implementation("com.alphacephei:vosk-android:0.3.47")
@@ -1964,13 +1968,25 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Debug APK
-        run: gradle assembleDebug
+        run: gradle assembleDebug --stacktrace
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: alia-android-apk
           path: app/build/outputs/apk/debug/app-debug.apk
+`,
+  },
+  {
+    path: 'gradle.properties',
+    name: 'gradle.properties',
+    category: 'gradle',
+    language: 'properties',
+    summary: 'Enables AndroidX (required by Jetpack Compose and Core KTX) and configures Gradle JVM memory.',
+    content: `org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+android.useAndroidX=true
+android.enableJetifier=true
+kotlin.code.style=official
 `,
   },
   {
