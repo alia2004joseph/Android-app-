@@ -73,7 +73,7 @@ object AliaServiceState {
  * BATTERY & PLAY PROTECT DESIGN:
  * - Uses START_STICKY so Android restarts the service if reclaimed under memory pressure.
  * - Does NOT acquire any screen wakelock—lets the phone sleep normally.
- * - Runs low-CPU Porcupine wake-word detection continuously (~2-5% battery/day).
+ * - Runs low-CPU Sherpa-ONNX wake-word detection continuously (~2-5% battery/day).
  * - Only runs full offline Vosk speech recognition for 5 seconds after wake word, then sleeps again.
  * - Attaches a deleteIntent so swiping away the notification cleanly stops background listening.
  */
@@ -159,19 +159,20 @@ class AliaListeningService : Service() {
     }
 
     /**
-     * PLACEHOLDER / HOOK FOR PORCUPINE WAKE WORD ("Hey Alia"):
-     * Called automatically by WakeWordEngine when Porcupine detects "Hey Alia",
-     * OR called manually when the user taps "Test Alia".
+     * WAKE WORD HOOK ("Hey Alia"):
+     * Called automatically by WakeWordEngine (Sherpa-ONNX KeywordSpotter) when
+     * "Hey Alia" is detected, OR called manually when the user taps "Test Alia".
+     * (You can also swap in Porcupine or another wake-word engine here later.)
      *
      * Important for Tecno/Infinix/Itel MediaTek chipsets:
-     * We explicitly stop Porcupine first so hardware AudioRecord is released before
-     * Vosk opens the 5-second command microphone stream.
+     * We explicitly stop WakeWordEngine first so hardware AudioRecord is released
+     * before Vosk opens the 5-second command microphone stream.
      */
     fun onWakeWordDetected() {
         if (commandWindowJob?.isActive == true) return
 
         commandWindowJob = serviceScope.launch {
-            // 1. Release Porcupine mic handle so budget phones don't fail AudioRecord init
+            // 1. Release wake-word mic handle so budget phones don't fail AudioRecord init
             wakeWordEngine.stop()
             delay(80L)
 

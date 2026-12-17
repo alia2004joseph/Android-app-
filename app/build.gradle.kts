@@ -5,11 +5,6 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val localProps = Properties().apply {
-    val file = rootProject.file("local.properties")
-    if (file.exists()) file.inputStream().use { load(it) }
-}
-
 val keystoreProps = Properties().apply {
     val file = rootProject.file("keystore.properties")
     if (file.exists()) file.inputStream().use { load(it) }
@@ -25,9 +20,6 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
-
-        val picovoiceKey = localProps.getProperty("PICOVOICE_ACCESS_KEY", "MISSING_KEY")
-        buildConfigField("String", "PICOVOICE_ACCESS_KEY", "\"$picovoiceKey\"")
     }
 
     signingConfigs {
@@ -57,7 +49,6 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 
     composeOptions {
@@ -85,8 +76,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Active Picovoice Porcupine wake-word engine ("Hey Alia")
-    implementation("ai.picovoice:porcupine-android:4.0.2")
+    // 100% open-source offline Sherpa-ONNX KWS AAR (placed in app/libs/ by CI or locally)
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
 
     // 100% offline Vosk speech recognizer for the 5-second command window
     implementation("com.alphacephei:vosk-android:0.3.47")

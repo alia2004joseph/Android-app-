@@ -61,7 +61,7 @@ export const KotlinStudioPanel: React.FC<KotlinStudioPanelProps> = ({
             Kotlin &amp; Jetpack Compose Android Project
           </h2>
           <p className="mt-0.5 text-xs text-[#A69CC4]">
-            Package com.alia.assistant · Min SDK 26 (Android 8.0+) · Porcupine 4.0.2 + Vosk offline
+            Package com.alia.assistant · Min SDK 26 (Android 8.0+) · Sherpa-ONNX KWS + Vosk offline
             5s window
           </p>
         </div>

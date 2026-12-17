@@ -1,3 +1,3 @@
--keep class ai.picovoice.porcupine.** { *; }
+-keep class com.k2fsa.sherpa.onnx.** { *; }
 -keep class org.vosk.** { *; }
 -keep class com.sun.jna.** { *; }

@@ -19,9 +19,25 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Write local.properties
+      - name: Download Sherpa-ONNX AAR & Offline Voice Models
         run: |
-          echo "PICOVOICE_ACCESS_KEY=${{ secrets.PICOVOICE_ACCESS_KEY }}" > local.properties
+          mkdir -p app/libs app/src/main/assets
+          curl -sSL -o app/libs/sherpa-onnx-2.0.4.aar             https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
+
+          curl -sSL -o kws-model.tar.bz2             https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2
+          tar -xf kws-model.tar.bz2 -C app/src/main/assets/
+          rm -f kws-model.tar.bz2
+
+          python3 -m pip install --quiet sherpa-onnx sentencepiece
+          printf "HEY ALIA :1.5 #0.25\n" > keywords_raw.txt
+          sherpa-onnx-cli text2token             --tokens-type bpe             --bpe-model app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/bpe.model             --tokens app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/tokens.txt             keywords_raw.txt             app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/keywords.txt
+          rm -f keywords_raw.txt
+
+          curl -sSL -o vosk-model.zip             https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -q vosk-model.zip -d vosk-tmp
+          mv vosk-tmp/vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
+          echo "alia-vosk-small-en-us-0.15" > app/src/main/assets/model-en-us/uuid
+          rm -rf vosk-model.zip vosk-tmp
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4

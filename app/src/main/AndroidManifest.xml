@@ -5,8 +5,8 @@
     <!--
       PLAY PROTECT & PRIVACY GUARANTEE:
       Alia NEVER requests INTERNET permission. We explicitly remove it here
-      with tools:node="remove" so third-party AAR manifest mergers (such as
-      Picovoice Porcupine) cannot silently inject INTERNET into the final APK.
+      with tools:node="remove" so no third-party library manifest merger can
+      silently inject INTERNET into the final APK.
     -->
     <uses-permission
         android:name="android.permission.INTERNET"

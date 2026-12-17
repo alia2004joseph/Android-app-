@@ -491,8 +491,8 @@ export default function App() {
               Offline Android Voice Assistant in Kotlin &amp; Jetpack Compose
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-[#A69CC4]">
-              Zero internet permission · Porcupine &ldquo;Hey Alia&rdquo; wake-word loop · 5-second
-              Vosk command window · Built for Tecno, Infinix, Itel, and Samsung phones.
+              Zero internet permission · Sherpa-ONNX &ldquo;Hey Alia&rdquo; wake-word loop ·
+              5-second Vosk command window · Built for Tecno, Infinix, Itel, and Samsung phones.
             </p>
           </div>
 
@@ -609,8 +609,8 @@ export default function App() {
                       <code className="font-mono-tabular text-violet-300">
                         tools:node=&quot;remove&quot;
                       </code>{' '}
-                      so Porcupine&apos;s AAR manifest cannot merge internet permission into your
-                      APK. Proves voice never leaves the device.
+                      so no third-party AAR manifest can merge internet permission into your APK.
+                      Proves voice never leaves the device.
                     </p>
                   </div>
 
@@ -689,7 +689,7 @@ export default function App() {
                     </div>
                     <p className="mt-2 text-xs leading-relaxed text-[#D6CEEE]">
                       Alia never keeps full speech recognition running continuously and never holds
-                      a screen wakelock. Porcupine runs at minimal CPU until{' '}
+                      a screen wakelock. Sherpa-ONNX Keyword Spotting runs at minimal CPU until{' '}
                       <code className="font-mono-tabular text-violet-300">
                         onWakeWordDetected()
                       </code>
@@ -718,16 +718,16 @@ export default function App() {
 
                 <div className="rounded-xl border border-[#261D40] bg-[#0D0819] p-4">
                   <h3 className="text-sm font-semibold text-[#F3F0FF]">
-                    Porcupine Offline Note Before Building APK
+                    Zero-Account GitHub Actions APK Build
                   </h3>
                   <p className="mt-1.5 text-xs leading-relaxed text-[#D6CEEE]">
-                    Drop your trained <code className="font-mono-tabular text-violet-300">hey_alia_android.ppn</code> file into{' '}
-                    <code className="font-mono-tabular text-violet-300">app/src/main/assets/</code>{' '}
-                    and add <code className="font-mono-tabular text-violet-300">PICOVOICE_ACCESS_KEY</code> to{' '}
-                    <code className="font-mono-tabular text-violet-300">local.properties</code>.
-                    Because <code className="font-mono-tabular text-violet-300">INTERNET</code> is
-                    removed from the manifest, ensure you use an offline Picovoice license or
-                    test directly via the built-in &ldquo;Test Alia&rdquo; hook.
+                    No Picovoice company email or AccessKey is required. The included{' '}
+                    <code className="font-mono-tabular text-violet-300">
+                      .github/workflows/build-apk.yml
+                    </code>{' '}
+                    automatically downloads the open-source Sherpa-ONNX 3.3M wake-word model (with{' '}
+                    <code className="font-mono-tabular text-violet-300">HEY ALIA</code> tokenized)
+                    and the offline Vosk English model when you push to GitHub.
                   </p>
                 </div>
               </div>

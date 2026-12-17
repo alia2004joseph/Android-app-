@@ -1,76 +1,160 @@
 package com.alia.assistant.voice
 
-import ai.picovoice.porcupine.PorcupineException
-import ai.picovoice.porcupine.PorcupineManager
-import ai.picovoice.porcupine.PorcupineManagerCallback
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.util.Log
-import com.alia.assistant.BuildConfig
+import androidx.core.content.ContextCompat
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.getFeatureConfig
+import com.k2fsa.sherpa.onnx.getKeywordsFile
+import com.k2fsa.sherpa.onnx.getKwsModelConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
- * Low-CPU wake-word engine for "Hey Alia" backed by Picovoice Porcupine.
+ * Low-CPU, 100% offline wake-word engine for "Hey Alia" backed by open-source
+ * Sherpa-ONNX Keyword Spotting (no account, no company email, no AccessKey, no internet).
  *
- * SETUP TO ACTIVATE ON DEVICE:
- * 1. Train/download "Hey Alia" keyword from Picovoice Console -> hey_alia_android.ppn
- * 2. Place it at: app/src/main/assets/hey_alia_android.ppn
- * 3. Add PICOVOICE_ACCESS_KEY=your_key to local.properties
- *
- * NOTE ON ZERO-INTERNET MANIFEST:
- * Because AndroidManifest.xml removes android.permission.INTERNET, standard free-tier
- * Picovoice AccessKeys that require periodic online license validation will throw
- * PorcupineActivationException if offline-only licensing is not enabled. In that case
- * WakeWordEngine catches the exception safely so the app continues working via "Test Alia".
+ * Uses the compact 3.3M Zipformer English model bundled by GitHub Actions at:
+ *   app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/
  */
 class WakeWordEngine(
     private val context: Context,
     private val onWakeWordTriggered: () -> Unit
 ) {
-    private var porcupineManager: PorcupineManager? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var keywordSpotter: KeywordSpotter? = null
+    private var listenJob: Job? = null
+
+    @Volatile
+    private var audioRecord: AudioRecord? = null
 
     fun start() {
-        val accessKey = BuildConfig.PICOVOICE_ACCESS_KEY
-        if (accessKey.isBlank() || accessKey == "MISSING_KEY") {
-            Log.i(TAG, "Porcupine AccessKey not set in local.properties; tap 'Test Alia' to test.")
+        if (listenJob?.isActive == true) return
+
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) return
+
+        val spotter = ensureSpotterInitialized() ?: return
+
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) {
+            Log.w(TAG, "AudioRecord buffer unavailable on this device.")
             return
         }
 
-        try {
-            if (porcupineManager == null) {
-                val callback = PorcupineManagerCallback { keywordIndex ->
-                    if (keywordIndex == 0) {
-                        onWakeWordTriggered()
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Mic permission missing: ${e.message}")
+            return
+        }
+
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            Log.w(TAG, "AudioRecord failed to initialize; Test Alia remains active.")
+            return
+        }
+
+        audioRecord = recorder
+        recorder.startRecording()
+
+        listenJob = scope.launch {
+            var stream: OnlineStream? = null
+            try {
+                stream = spotter.createStream()
+                val chunkSamples = (sampleRate * 0.1).toInt() // 100ms low-CPU chunks
+                val shortBuffer = ShortArray(chunkSamples)
+
+                while (isActive) {
+                    val read = recorder.read(shortBuffer, 0, shortBuffer.size)
+                    if (read > 0) {
+                        val floatSamples = FloatArray(read) { shortBuffer[it] / 32768.0f }
+                        stream.acceptWaveform(floatSamples, sampleRate)
+
+                        while (spotter.isReady(stream)) {
+                            spotter.decode(stream)
+                            val detected = spotter.getResult(stream).keyword
+                            if (detected.isNotBlank()) {
+                                spotter.reset(stream)
+                                onWakeWordTriggered()
+                                return@launch
+                            }
+                        }
                     }
                 }
-
-                porcupineManager = PorcupineManager.Builder()
-                    .setAccessKey(accessKey)
-                    .setKeywordPath("hey_alia_android.ppn")
-                    .setSensitivity(0.65f)
-                    .build(context, callback)
+            } catch (e: Exception) {
+                Log.w(TAG, "Wake-word loop stopped: ${e.message}")
+            } finally {
+                runCatching { stream?.release() }
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                if (audioRecord === recorder) audioRecord = null
             }
-            porcupineManager?.start()
-        } catch (e: PorcupineException) {
-            // Fails gracefully without crashing service if .ppn asset or offline license is absent
-            Log.w(TAG, "Porcupine standby unavailable (${e.message}). Manual Test Alia remains active.")
         }
     }
 
     fun stop() {
-        try {
-            porcupineManager?.stop()
-        } catch (e: PorcupineException) {
-            Log.w(TAG, "Failed stopping Porcupine cleanly: ${e.message}")
-        }
+        listenJob?.cancel()
+        listenJob = null
+        runCatching { audioRecord?.stop() }
+        runCatching { audioRecord?.release() }
+        audioRecord = null
     }
 
     fun release() {
-        try {
-            porcupineManager?.stop()
-            porcupineManager?.delete()
-        } catch (e: PorcupineException) {
-            Log.w(TAG, "Failed deleting Porcupine: ${e.message}")
-        } finally {
-            porcupineManager = null
+        stop()
+        runCatching { keywordSpotter?.release() }
+        keywordSpotter = null
+        scope.cancel()
+    }
+
+    private fun ensureSpotterInitialized(): KeywordSpotter? {
+        if (keywordSpotter != null) return keywordSpotter
+        return runCatching {
+            val modelConfig = getKwsModelConfig(type = 1)
+                ?: error("Sherpa KWS model config unavailable")
+            val config = KeywordSpotterConfig(
+                featConfig = getFeatureConfig(sampleRate = 16000, featureDim = 80),
+                modelConfig = modelConfig,
+                keywordsFile = getKeywordsFile(type = 1),
+                keywordsScore = 1.5f,
+                keywordsThreshold = 0.25f
+            )
+            KeywordSpotter(assetManager = context.assets, config = config).also {
+                keywordSpotter = it
+            }
+        }.getOrElse { error ->
+            Log.w(
+                TAG,
+                "Sherpa-ONNX KWS assets not loaded (${error.message}). Tap 'Test Alia' to test."
+            )
+            null
         }
     }
 

@@ -15,8 +15,8 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     <!--
       PLAY PROTECT & PRIVACY GUARANTEE:
       Alia NEVER requests INTERNET permission. We explicitly remove it here
-      with tools:node="remove" so third-party AAR manifest mergers (such as
-      Picovoice Porcupine) cannot silently inject INTERNET into the final APK.
+      with tools:node="remove" so no third-party library manifest merger can
+      silently inject INTERNET into the final APK.
     -->
     <uses-permission
         android:name="android.permission.INTERNET"
@@ -768,7 +768,7 @@ private fun SettingsAndBatteryScreen(context: Context) {
     category: 'kotlin',
     language: 'kotlin',
     summary:
-      'START_STICKY Foreground Service with permanent notification, swipe-away stop deleteIntent, zero screen wakelock, and 2-stage Porcupine -> 5s Vosk pipeline.',
+      'START_STICKY Foreground Service with permanent notification, swipe-away stop deleteIntent, zero screen wakelock, and 2-stage Sherpa-ONNX KWS -> 5s Vosk pipeline.',
     content: `package com.alia.assistant.service
 
 import android.Manifest
@@ -844,7 +844,7 @@ object AliaServiceState {
  * BATTERY & PLAY PROTECT DESIGN:
  * - Uses START_STICKY so Android restarts the service if reclaimed under memory pressure.
  * - Does NOT acquire any screen wakelock—lets the phone sleep normally.
- * - Runs low-CPU Porcupine wake-word detection continuously (~2-5% battery/day).
+ * - Runs low-CPU Sherpa-ONNX wake-word detection continuously (~2-5% battery/day).
  * - Only runs full offline Vosk speech recognition for 5 seconds after wake word, then sleeps again.
  * - Attaches a deleteIntent so swiping away the notification cleanly stops background listening.
  */
@@ -930,19 +930,20 @@ class AliaListeningService : Service() {
     }
 
     /**
-     * PLACEHOLDER / HOOK FOR PORCUPINE WAKE WORD ("Hey Alia"):
-     * Called automatically by WakeWordEngine when Porcupine detects "Hey Alia",
-     * OR called manually when the user taps "Test Alia".
+     * WAKE WORD HOOK ("Hey Alia"):
+     * Called automatically by WakeWordEngine (Sherpa-ONNX KeywordSpotter) when
+     * "Hey Alia" is detected, OR called manually when the user taps "Test Alia".
+     * (You can also swap in Porcupine or another wake-word engine here later.)
      *
      * Important for Tecno/Infinix/Itel MediaTek chipsets:
-     * We explicitly stop Porcupine first so hardware AudioRecord is released before
-     * Vosk opens the 5-second command microphone stream.
+     * We explicitly stop WakeWordEngine first so hardware AudioRecord is released
+     * before Vosk opens the 5-second command microphone stream.
      */
     fun onWakeWordDetected() {
         if (commandWindowJob?.isActive == true) return
 
         commandWindowJob = serviceScope.launch {
-            // 1. Release Porcupine mic handle so budget phones don't fail AudioRecord init
+            // 1. Release wake-word mic handle so budget phones don't fail AudioRecord init
             wakeWordEngine.stop()
             delay(80L)
 
@@ -1073,80 +1074,164 @@ class AliaListeningService : Service() {
     category: 'kotlin',
     language: 'kotlin',
     summary:
-      'Active Picovoice Porcupine (4.0.2) manager wired to hey_alia_android.ppn and onWakeWordTriggered(), with clean mic release and safe fallback.',
+      '100% open-source offline Sherpa-ONNX KeywordSpotter for "Hey Alia" (zero accounts, zero license keys, zero internet) with clean AudioRecord release.',
     content: `package com.alia.assistant.voice
 
-import ai.picovoice.porcupine.PorcupineException
-import ai.picovoice.porcupine.PorcupineManager
-import ai.picovoice.porcupine.PorcupineManagerCallback
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
+import android.media.MediaRecorder
 import android.util.Log
-import com.alia.assistant.BuildConfig
+import androidx.core.content.ContextCompat
+import com.k2fsa.sherpa.onnx.KeywordSpotter
+import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.getFeatureConfig
+import com.k2fsa.sherpa.onnx.getKeywordsFile
+import com.k2fsa.sherpa.onnx.getKwsModelConfig
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 
 /**
- * Low-CPU wake-word engine for "Hey Alia" backed by Picovoice Porcupine.
+ * Low-CPU, 100% offline wake-word engine for "Hey Alia" backed by open-source
+ * Sherpa-ONNX Keyword Spotting (no account, no company email, no AccessKey, no internet).
  *
- * SETUP TO ACTIVATE ON DEVICE:
- * 1. Train/download "Hey Alia" keyword from Picovoice Console -> hey_alia_android.ppn
- * 2. Place it at: app/src/main/assets/hey_alia_android.ppn
- * 3. Add PICOVOICE_ACCESS_KEY=your_key to local.properties
- *
- * NOTE ON ZERO-INTERNET MANIFEST:
- * Because AndroidManifest.xml removes android.permission.INTERNET, standard free-tier
- * Picovoice AccessKeys that require periodic online license validation will throw
- * PorcupineActivationException if offline-only licensing is not enabled. In that case
- * WakeWordEngine catches the exception safely so the app continues working via "Test Alia".
+ * Uses the compact 3.3M Zipformer English model bundled by GitHub Actions at:
+ *   app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/
  */
 class WakeWordEngine(
     private val context: Context,
     private val onWakeWordTriggered: () -> Unit
 ) {
-    private var porcupineManager: PorcupineManager? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var keywordSpotter: KeywordSpotter? = null
+    private var listenJob: Job? = null
+
+    @Volatile
+    private var audioRecord: AudioRecord? = null
 
     fun start() {
-        val accessKey = BuildConfig.PICOVOICE_ACCESS_KEY
-        if (accessKey.isBlank() || accessKey == "MISSING_KEY") {
-            Log.i(TAG, "Porcupine AccessKey not set in local.properties; tap 'Test Alia' to test.")
+        if (listenJob?.isActive == true) return
+
+        val hasMic = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!hasMic) return
+
+        val spotter = ensureSpotterInitialized() ?: return
+
+        val sampleRate = 16000
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) {
+            Log.w(TAG, "AudioRecord buffer unavailable on this device.")
             return
         }
 
-        try {
-            if (porcupineManager == null) {
-                val callback = PorcupineManagerCallback { keywordIndex ->
-                    if (keywordIndex == 0) {
-                        onWakeWordTriggered()
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                minBuf * 2
+            )
+        } catch (e: SecurityException) {
+            Log.w(TAG, "Mic permission missing: \${e.message}")
+            return
+        }
+
+        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+            recorder.release()
+            Log.w(TAG, "AudioRecord failed to initialize; Test Alia remains active.")
+            return
+        }
+
+        audioRecord = recorder
+        recorder.startRecording()
+
+        listenJob = scope.launch {
+            var stream: OnlineStream? = null
+            try {
+                stream = spotter.createStream()
+                val chunkSamples = (sampleRate * 0.1).toInt() // 100ms low-CPU chunks
+                val shortBuffer = ShortArray(chunkSamples)
+
+                while (isActive) {
+                    val read = recorder.read(shortBuffer, 0, shortBuffer.size)
+                    if (read > 0) {
+                        val floatSamples = FloatArray(read) { shortBuffer[it] / 32768.0f }
+                        stream.acceptWaveform(floatSamples, sampleRate)
+
+                        while (spotter.isReady(stream)) {
+                            spotter.decode(stream)
+                            val detected = spotter.getResult(stream).keyword
+                            if (detected.isNotBlank()) {
+                                spotter.reset(stream)
+                                onWakeWordTriggered()
+                                return@launch
+                            }
+                        }
                     }
                 }
-
-                porcupineManager = PorcupineManager.Builder()
-                    .setAccessKey(accessKey)
-                    .setKeywordPath("hey_alia_android.ppn")
-                    .setSensitivity(0.65f)
-                    .build(context, callback)
+            } catch (e: Exception) {
+                Log.w(TAG, "Wake-word loop stopped: \${e.message}")
+            } finally {
+                runCatching { stream?.release() }
+                runCatching { recorder.stop() }
+                runCatching { recorder.release() }
+                if (audioRecord === recorder) audioRecord = null
             }
-            porcupineManager?.start()
-        } catch (e: PorcupineException) {
-            // Fails gracefully without crashing service if .ppn asset or offline license is absent
-            Log.w(TAG, "Porcupine standby unavailable (\${e.message}). Manual Test Alia remains active.")
         }
     }
 
     fun stop() {
-        try {
-            porcupineManager?.stop()
-        } catch (e: PorcupineException) {
-            Log.w(TAG, "Failed stopping Porcupine cleanly: \${e.message}")
-        }
+        listenJob?.cancel()
+        listenJob = null
+        runCatching { audioRecord?.stop() }
+        runCatching { audioRecord?.release() }
+        audioRecord = null
     }
 
     fun release() {
-        try {
-            porcupineManager?.stop()
-            porcupineManager?.delete()
-        } catch (e: PorcupineException) {
-            Log.w(TAG, "Failed deleting Porcupine: \${e.message}")
-        } finally {
-            porcupineManager = null
+        stop()
+        runCatching { keywordSpotter?.release() }
+        keywordSpotter = null
+        scope.cancel()
+    }
+
+    private fun ensureSpotterInitialized(): KeywordSpotter? {
+        if (keywordSpotter != null) return keywordSpotter
+        return runCatching {
+            val modelConfig = getKwsModelConfig(type = 1)
+                ?: error("Sherpa KWS model config unavailable")
+            val config = KeywordSpotterConfig(
+                featConfig = getFeatureConfig(sampleRate = 16000, featureDim = 80),
+                modelConfig = modelConfig,
+                keywordsFile = getKeywordsFile(type = 1),
+                keywordsScore = 1.5f,
+                keywordsThreshold = 0.25f
+            )
+            KeywordSpotter(assetManager = context.assets, config = config).also {
+                keywordSpotter = it
+            }
+        }.getOrElse { error ->
+            Log.w(
+                TAG,
+                "Sherpa-ONNX KWS assets not loaded (\${error.message}). Tap 'Test Alia' to test."
+            )
+            null
         }
     }
 
@@ -1666,17 +1751,12 @@ fun AliaTheme(content: @Composable () -> Unit) {
     category: 'gradle',
     language: 'gradle',
     summary:
-      'Android 8.0+ (API 26) config with Compose BOM, Porcupine 4.0.2, Vosk offline SDK, local.properties key injection, and release keystore signing.',
+      'Android 8.0+ (API 26) config with Compose BOM, Sherpa-ONNX offline KWS AAR, Vosk offline SDK, and release keystore signing.',
     content: `import java.util.Properties
 
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
-}
-
-val localProps = Properties().apply {
-    val file = rootProject.file("local.properties")
-    if (file.exists()) file.inputStream().use { load(it) }
 }
 
 val keystoreProps = Properties().apply {
@@ -1694,9 +1774,6 @@ android {
         targetSdk = 34
         versionCode = 1
         versionName = "1.0.0"
-
-        val picovoiceKey = localProps.getProperty("PICOVOICE_ACCESS_KEY", "MISSING_KEY")
-        buildConfigField("String", "PICOVOICE_ACCESS_KEY", "\\"\$picovoiceKey\\"")
     }
 
     signingConfigs {
@@ -1726,7 +1803,6 @@ android {
 
     buildFeatures {
         compose = true
-        buildConfig = true
     }
 
     composeOptions {
@@ -1754,8 +1830,8 @@ dependencies {
     implementation("androidx.compose.material:material-icons-extended")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
 
-    // Active Picovoice Porcupine wake-word engine ("Hey Alia")
-    implementation("ai.picovoice:porcupine-android:4.0.2")
+    // 100% open-source offline Sherpa-ONNX KWS AAR (placed in app/libs/ by CI or locally)
+    implementation(fileTree(mapOf("dir" to "libs", "include" to listOf("*.aar"))))
 
     // 100% offline Vosk speech recognizer for the 5-second command window
     implementation("com.alphacephei:vosk-android:0.3.47")
@@ -1840,7 +1916,7 @@ zipStorePath=wrapper/dists
     name: 'build-apk.yml',
     category: 'gradle',
     language: 'properties',
-    summary: 'GitHub Actions workflow to build the Alia Android APK automatically in the cloud.',
+    summary: 'GitHub Actions workflow that auto-downloads Sherpa-ONNX KWS + Vosk offline models and builds the Android APK with zero API keys.',
     content: `name: Build Alia Android APK
 
 on:
@@ -1862,9 +1938,33 @@ jobs:
           distribution: temurin
           java-version: 17
 
-      - name: Write local.properties
+      - name: Download Sherpa-ONNX AAR & Offline Voice Models
         run: |
-          echo "PICOVOICE_ACCESS_KEY=\${{ secrets.PICOVOICE_ACCESS_KEY }}" > local.properties
+          mkdir -p app/libs app/src/main/assets
+          curl -sSL -o app/libs/sherpa-onnx-2.0.4.aar \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-2.0.4.aar
+
+          curl -sSL -o kws-model.tar.bz2 \
+            https://github.com/k2-fsa/sherpa-onnx/releases/download/kws-models/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01.tar.bz2
+          tar -xf kws-model.tar.bz2 -C app/src/main/assets/
+          rm -f kws-model.tar.bz2
+
+          python3 -m pip install --quiet sherpa-onnx sentencepiece
+          printf "HEY ALIA :1.5 #0.25\\n" > keywords_raw.txt
+          sherpa-onnx-cli text2token \
+            --tokens-type bpe \
+            --bpe-model app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/bpe.model \
+            --tokens app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/tokens.txt \
+            keywords_raw.txt \
+            app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/keywords.txt
+          rm -f keywords_raw.txt
+
+          curl -sSL -o vosk-model.zip \
+            https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -q vosk-model.zip -d vosk-tmp
+          mv vosk-tmp/vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
+          echo "alia-vosk-small-en-us-0.15" > app/src/main/assets/model-en-us/uuid
+          rm -rf vosk-model.zip vosk-tmp
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4
@@ -1898,7 +1998,7 @@ jobs:
     name: 'settings.gradle.kts',
     category: 'gradle',
     language: 'gradle',
-    summary: 'Gradle repositories including Maven Central for Porcupine and Vosk.',
+    summary: 'Gradle repositories including Maven Central for Vosk and AndroidX.',
     content: `pluginManagement {
     repositories {
         google()
@@ -1924,20 +2024,10 @@ include(":app")
     name: 'proguard-rules.pro',
     category: 'gradle',
     language: 'properties',
-    summary: 'Keep rules for Porcupine JNI and Vosk offline recognizer in release builds.',
-    content: `-keep class ai.picovoice.porcupine.** { *; }
+    summary: 'Keep rules for Sherpa-ONNX JNI and Vosk offline recognizer in release builds.',
+    content: `-keep class com.k2fsa.sherpa.onnx.** { *; }
 -keep class org.vosk.** { *; }
 -keep class com.sun.jna.** { *; }
-`,
-  },
-  {
-    path: 'local.properties.example',
-    name: 'local.properties.example',
-    category: 'gradle',
-    language: 'properties',
-    summary: 'Template for supplying your Picovoice AccessKey locally without committing secrets.',
-    content: `# Copy to local.properties (never commit real keys)
-PICOVOICE_ACCESS_KEY=YOUR_PICOVOICE_ACCESS_KEY
 `,
   },
   {
@@ -1958,24 +2048,23 @@ keyPassword=CHANGE_ME
     name: 'README.md',
     category: 'docs',
     language: 'markdown',
-    summary: 'Step-by-step Android Studio build, Porcupine .ppn, Vosk offline model, and release signing guide.',
+    summary: 'Zero-account build guide using Sherpa-ONNX KWS + Vosk offline models.',
     content: `# Alia — 100% Offline Android Voice Assistant
 
 ## Architecture Highlights
 - **Zero INTERNET permission**: \`AndroidManifest.xml\` explicitly removes \`android.permission.INTERNET\` via \`tools:node="remove"\`.
+- **Zero Accounts or API Keys**: Uses open-source **Sherpa-ONNX Keyword Spotting** (3.3M Zipformer) for \`"Hey Alia"\` and **Vosk** for the 5-second offline command window.
 - **Two-Stage Low Battery Pipeline**:
-  1. \`AliaListeningService\` (\`START_STICKY\`, \`foregroundServiceType="microphone"\`, zero screen wakelocks) runs \`WakeWordEngine\` (Porcupine) continuously.
-  2. When \`onWakeWordDetected()\` fires, Porcupine stops briefly to free the microphone, \`VoskCommandRecognizer\` opens for a strict **5-second** command window, \`LocalIntentMatcher\` executes the command locally, and the service returns to sleep.
+  1. \`AliaListeningService\` (\`START_STICKY\`, \`foregroundServiceType="microphone"\`, zero screen wakelocks) runs \`WakeWordEngine\` continuously.
+  2. When \`onWakeWordDetected()\` fires, \`WakeWordEngine\` releases the mic cleanly, \`VoskCommandRecognizer\` opens for a strict **5-second** command window, \`LocalIntentMatcher\` executes the command locally, and the service returns to sleep.
 - **Progressive One-by-One Permissions**:
   - First launch requests **only** \`RECORD_AUDIO\`.
   - \`READ_CONTACTS\` + \`CALL_PHONE\` are requested only when saying \`"Call [contact]"\`.
   - \`SCHEDULE_EXACT_ALARM\` is requested only when setting an alarm.
 
-## Before Building in Android Studio or GitHub Actions
-1. Copy \`local.properties.example\` to \`local.properties\` and set \`PICOVOICE_ACCESS_KEY\` (or add \`PICOVOICE_ACCESS_KEY\` as a GitHub Actions Repository Secret).
-2. Download your \`hey_alia_android.ppn\` wake-word file from Picovoice Console and place it at \`app/src/main/assets/hey_alia_android.ppn\`.
-3. Download \`vosk-model-small-en-us-0.15\` and place its contents inside \`app/src/main/assets/model-en-us/\`.
-4. Copy \`keystore.properties.example\` to \`keystore.properties\` and generate a release keystore (\`keytool -genkeypair ...\`) so Google Play Protect recognizes your signed release APK.
+## Building an APK
+1. **Easiest (GitHub Actions)**: Push to GitHub and open the **Actions** tab—the workflow automatically downloads \`sherpa-onnx-2.0.4.aar\`, the 3.3M English KWS model (with \`HEY ALIA\` tokenized), and \`vosk-model-small-en-us-0.15\`, then outputs \`alia-android-apk\`.
+2. **Release Signing for Play Protect**: Copy \`keystore.properties.example\` to \`keystore.properties\` and generate a release keystore (\`keytool -genkeypair ...\`) to build a signed release APK.
 `,
   },
 ];
