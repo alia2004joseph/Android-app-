@@ -1,0 +1,1860 @@
+import { AndroidProjectFile } from '../types/alia';
+
+export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
+  {
+    path: 'app/src/main/AndroidManifest.xml',
+    name: 'AndroidManifest.xml',
+    category: 'manifest',
+    language: 'xml',
+    summary:
+      'Zero-INTERNET manifest (explicitly stripped via tools:node="remove"), progressive permissions, API 30+ <queries>, and foregroundServiceType="microphone".',
+    content: `<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!--
+      PLAY PROTECT & PRIVACY GUARANTEE:
+      Alia NEVER requests INTERNET permission. We explicitly remove it here
+      with tools:node="remove" so third-party AAR manifest mergers (such as
+      Picovoice Porcupine) cannot silently inject INTERNET into the final APK.
+    -->
+    <uses-permission
+        android:name="android.permission.INTERNET"
+        tools:node="remove" />
+
+    <!-- Asked ONLY on first open with explanation: "Alia needs mic to listen for Hey Alia offline." -->
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- Required for background listening notification & Android 14+ mic foreground service -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
+    <!-- Asked ONLY when user says "Call [contact]" -->
+    <uses-permission android:name="android.permission.READ_CONTACTS" />
+    <uses-permission android:name="android.permission.CALL_PHONE" />
+
+    <!-- Asked ONLY when user sets an alarm -->
+    <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+    <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+
+    <!-- Opened by Step 1 of Battery Setup screen (Unrestricted / Don't optimize) -->
+    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
+
+    <!-- Android 11+ (API 30) package visibility for launching WhatsApp, YouTube, Camera, and Clock -->
+    <queries>
+        <package android:name="com.whatsapp" />
+        <package android:name="com.whatsapp.w4b" />
+        <package android:name="com.google.android.youtube" />
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SET_ALARM" />
+        </intent>
+    </queries>
+
+    <application
+        android:allowBackup="false"
+        android:icon="@mipmap/ic_launcher"
+        android:label="Alia"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.Alia">
+
+        <!-- Single Activity UI built in Jetpack Compose -->
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+
+        <!--
+          Always-on wake-word Foreground Service.
+          Uses START_STICKY, NO screen wakelock, and stops cleanly if notification is swiped away.
+        -->
+        <service
+            android:name=".service.AliaListeningService"
+            android:enabled="true"
+            android:exported="false"
+            android:foregroundServiceType="microphone" />
+
+    </application>
+</manifest>
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/MainActivity.kt',
+    name: 'MainActivity.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'Single-Activity Jetpack Compose UI with obsidian purple theme, glowing mic orb, progressive one-by-one permissions, "Test Alia" trigger, Commands list, and Settings.',
+    content: `package com.alia.assistant
+
+import android.Manifest
+import android.app.AlarmManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Build
+import android.os.Bundle
+import android.provider.Settings
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.compose.setContent
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.*
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.scale
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import com.alia.assistant.intent.LocalIntentMatcher
+import com.alia.assistant.service.AliaListeningService
+import com.alia.assistant.service.AliaServiceState
+import com.alia.assistant.service.ListeningPhase
+import com.alia.assistant.ui.AliaColors
+import com.alia.assistant.ui.AliaTheme
+import com.alia.assistant.ui.BatterySetupScreen
+
+class MainActivity : ComponentActivity() {
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContent {
+            AliaTheme {
+                AliaAppRoot()
+            }
+        }
+    }
+}
+
+private enum class AliaTab { ASSISTANT, COMMANDS, SETTINGS }
+
+@Composable
+private fun AliaAppRoot() {
+    val context = LocalContext.current
+    val serviceState by AliaServiceState.state.collectAsState()
+    var activeTab by remember { mutableStateOf(AliaTab.ASSISTANT) }
+
+    // Pending command held while asking just-in-time Contacts/Call or Exact Alarm permission
+    var pendingCallCommand by remember { mutableStateOf<String?>(null) }
+    var pendingAlarmCommand by remember { mutableStateOf<String?>(null) }
+
+    // First-open single permission check: ONLY ask RECORD_AUDIO upfront
+    var hasMicPermission by remember {
+        mutableStateOf(
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+        )
+    }
+
+    // Android 13+ notification permission launcher (requested softly after mic is granted)
+    val notificationLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        AliaListeningService.start(context)
+    }
+
+    // 1) First-open RECORD_AUDIO launcher
+    val micPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        hasMicPermission = granted
+        if (granted) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
+                PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                AliaListeningService.start(context)
+            }
+        }
+    }
+
+    // 2) Progressive Call permission launcher (ONLY when user says "Call Mom", etc.)
+    val callPermissionsLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestMultiplePermissions()
+    ) { results ->
+        val allGranted = results[Manifest.permission.READ_CONTACTS] == true &&
+            results[Manifest.permission.CALL_PHONE] == true
+        val queued = pendingCallCommand
+        pendingCallCommand = null
+        if (allGranted && queued != null) {
+            LocalIntentMatcher.executeCommand(context, queued)
+        }
+    }
+
+    // Start foreground listening automatically if mic is already granted
+    LaunchedEffect(hasMicPermission) {
+        if (hasMicPermission && !serviceState.isServiceRunning && !serviceState.stoppedByNotificationSwipe) {
+            AliaListeningService.start(context)
+        }
+    }
+
+    // Intercept just-in-time permission requests raised by LocalIntentMatcher
+    LaunchedEffect(serviceState.pendingPermissionPrompt) {
+        when (val prompt = serviceState.pendingPermissionPrompt) {
+            is AliaServiceState.PendingPermission.ContactsAndCall -> {
+                pendingCallCommand = prompt.originalTranscript
+            }
+            is AliaServiceState.PendingPermission.ExactAlarm -> {
+                pendingAlarmCommand = prompt.originalTranscript
+            }
+            null -> Unit
+        }
+    }
+
+    Scaffold(
+        containerColor = AliaColors.ObsidianBg,
+        bottomBar = {
+            NavigationBar(
+                containerColor = AliaColors.SurfaceCard,
+                contentColor = AliaColors.TextPrimary
+            ) {
+                NavigationBarItem(
+                    selected = activeTab == AliaTab.ASSISTANT,
+                    onClick = { activeTab = AliaTab.ASSISTANT },
+                    icon = { Icon(Icons.Rounded.Mic, contentDescription = "Assistant") },
+                    label = { Text("Alia") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = AliaColors.VioletGlow,
+                        selectedTextColor = AliaColors.TextPrimary,
+                        indicatorColor = AliaColors.VioletAccent.copy(alpha = 0.22f)
+                    )
+                )
+                NavigationBarItem(
+                    selected = activeTab == AliaTab.COMMANDS,
+                    onClick = { activeTab = AliaTab.COMMANDS },
+                    icon = { Icon(Icons.Rounded.FormatListBulleted, contentDescription = "Commands") },
+                    label = { Text("Commands") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = AliaColors.VioletGlow,
+                        selectedTextColor = AliaColors.TextPrimary,
+                        indicatorColor = AliaColors.VioletAccent.copy(alpha = 0.22f)
+                    )
+                )
+                NavigationBarItem(
+                    selected = activeTab == AliaTab.SETTINGS,
+                    onClick = { activeTab = AliaTab.SETTINGS },
+                    icon = { Icon(Icons.Rounded.Settings, contentDescription = "Settings") },
+                    label = { Text("Settings") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = AliaColors.VioletGlow,
+                        selectedTextColor = AliaColors.TextPrimary,
+                        indicatorColor = AliaColors.VioletAccent.copy(alpha = 0.22f)
+                    )
+                )
+            }
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+        ) {
+            when (activeTab) {
+                AliaTab.ASSISTANT -> AssistantScreen(
+                    hasMicPermission = hasMicPermission,
+                    serviceState = serviceState,
+                    onRequestMic = {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    },
+                    onTestAlia = {
+                        if (!hasMicPermission) {
+                            micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                        } else {
+                            AliaListeningService.triggerTestWakeWord(context)
+                        }
+                    },
+                    onRestartService = { AliaListeningService.start(context) }
+                )
+
+                AliaTab.COMMANDS -> CommandsListScreen(
+                    onRunTestPhrase = { phrase ->
+                        activeTab = AliaTab.ASSISTANT
+                        LocalIntentMatcher.executeCommand(context, phrase)
+                    }
+                )
+
+                AliaTab.SETTINGS -> SettingsAndBatteryScreen(context = context)
+            }
+
+            // First-open single-permission modal (only RECORD_AUDIO)
+            if (!hasMicPermission) {
+                FirstOpenMicPermissionDialog(
+                    onAllowClick = {
+                        micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                    }
+                )
+            }
+
+            // Just-in-time Contacts + Call permission dialog (only triggered on "Call ...")
+            if (pendingCallCommand != null) {
+                AlertDialog(
+                    onDismissRequest = {
+                        pendingCallCommand = null
+                        AliaServiceState.clearPendingPermission()
+                    },
+                    containerColor = AliaColors.SurfaceCard,
+                    titleContentColor = AliaColors.TextPrimary,
+                    textContentColor = AliaColors.TextSecondary,
+                    title = { Text("Allow Contacts & Phone Access?") },
+                    text = {
+                        Text(
+                            "Alia only asks for Contacts and Phone permissions when you ask to call someone. " +
+                                "No call logs or contacts ever leave your device."
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                AliaServiceState.clearPendingPermission()
+                                callPermissionsLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.READ_CONTACTS,
+                                        Manifest.permission.CALL_PHONE
+                                    )
+                                )
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+                        ) { Text("Allow Call Access") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            pendingCallCommand = null
+                            AliaServiceState.clearPendingPermission()
+                        }) { Text("Cancel", color = AliaColors.TextSecondary) }
+                    }
+                )
+            }
+
+            // Just-in-time Exact Alarm permission dialog (only triggered on "Set alarm for ...")
+            if (pendingAlarmCommand != null) {
+                AlertDialog(
+                    onDismissRequest = {
+                        pendingAlarmCommand = null
+                        AliaServiceState.clearPendingPermission()
+                    },
+                    containerColor = AliaColors.SurfaceCard,
+                    titleContentColor = AliaColors.TextPrimary,
+                    textContentColor = AliaColors.TextSecondary,
+                    title = { Text("Allow Exact Alarms?") },
+                    text = {
+                        Text(
+                            "Alia needs exact alarm access only when you set an alarm by voice so it rings on time."
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                val cmd = pendingAlarmCommand
+                                pendingAlarmCommand = null
+                                AliaServiceState.clearPendingPermission()
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                                    val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                                    if (!alarmMgr.canScheduleExactAlarms()) {
+                                        val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                            data = Uri.parse("package:\${context.packageName}")
+                                        }
+                                        context.startActivity(intent)
+                                        return@Button
+                                    }
+                                }
+                                if (cmd != null) LocalIntentMatcher.executeCommand(context, cmd)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+                        ) { Text("Grant Alarm Access") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            pendingAlarmCommand = null
+                            AliaServiceState.clearPendingPermission()
+                        }) { Text("Not now", color = AliaColors.TextSecondary) }
+                    }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AssistantScreen(
+    hasMicPermission: Boolean,
+    serviceState: AliaServiceState.State,
+    onRequestMic: () -> Unit,
+    onTestAlia: () -> Unit,
+    onRestartService: () -> Unit
+) {
+    val infiniteTransition = rememberInfiniteTransition(label = "mic_pulse")
+    val pulseScale by infiniteTransition.animateFloat(
+        initialValue = 1f,
+        targetValue = if (serviceState.phase == ListeningPhase.COMMAND_WINDOW) 1.18f else 1.07f,
+        animationSpec = infiniteRepeatable(
+            animation = tween(durationMillis = if (serviceState.phase == ListeningPhase.COMMAND_WINDOW) 850 else 2200),
+            repeatMode = RepeatMode.Reverse
+        ),
+        label = "scale"
+    )
+
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(horizontal = 24.dp, vertical = 20.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.SpaceBetween
+    ) {
+        // Header status & offline note
+        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Text(
+                text = "Alia",
+                fontSize = 28.sp,
+                fontWeight = FontWeight.Bold,
+                color = AliaColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+                text = when {
+                    !hasMicPermission -> "Microphone permission required to listen offline"
+                    serviceState.stoppedByNotificationSwipe ->
+                        "Listening stopped because notification was swiped away"
+                    serviceState.phase == ListeningPhase.COMMAND_WINDOW ->
+                        "Listening for command... (\${serviceState.commandSecondsLeft}s)"
+                    serviceState.isServiceRunning ->
+                        "Say \"Hey Alia\" · 100% offline"
+                    else -> "Standby · Tap Test Alia or Start Service"
+                },
+                fontSize = 14.sp,
+                color = AliaColors.TextSecondary,
+                textAlign = TextAlign.Center
+            )
+        }
+
+        // Swipe-away explanation banner when user dismisses the foreground notification
+        if (serviceState.stoppedByNotificationSwipe) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(AliaColors.SurfaceCard)
+                    .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(16.dp))
+                    .padding(16.dp),
+                horizontalAlignment = Alignment.CenterHorizontally
+            ) {
+                Text(
+                    text = "Background listening paused",
+                    fontWeight = FontWeight.SemiBold,
+                    color = AliaColors.TextPrimary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = "If you swipe away the \"Alia is listening...\" notification, Android stops background wake-word listening. Tap below to resume.",
+                    fontSize = 13.sp,
+                    color = AliaColors.TextSecondary,
+                    textAlign = TextAlign.Center
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    onClick = onRestartService,
+                    colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+                ) {
+                    Text("Resume Listening Service")
+                }
+            }
+        }
+
+        // Center big glowing violet microphone button
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier.size(220.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(200.dp)
+                    .scale(pulseScale)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.radialGradient(
+                            colors = listOf(
+                                AliaColors.VioletAccent.copy(alpha = 0.42f),
+                                Color.Transparent
+                            )
+                        )
+                    )
+            )
+            Box(
+                contentAlignment = Alignment.Center,
+                modifier = Modifier
+                    .size(136.dp)
+                    .clip(CircleShape)
+                    .background(
+                        Brush.verticalGradient(
+                            colors = listOf(AliaColors.VioletGlow, AliaColors.VioletAccent)
+                        )
+                    )
+                    .border(2.dp, Color.White.copy(alpha = 0.25f), CircleShape)
+                    .clickable {
+                        if (!hasMicPermission) onRequestMic() else onTestAlia()
+                    }
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Mic,
+                    contentDescription = "Tap to test Alia",
+                    tint = Color.White,
+                    modifier = Modifier.size(52.dp)
+                )
+            }
+        }
+
+        // Below mic: Transcript ("What Alia heard") + Response + Test Alia button
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(AliaColors.SurfaceCard)
+                    .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(18.dp))
+                    .padding(16.dp)
+            ) {
+                Text(
+                    text = "What Alia heard",
+                    fontSize = 12.sp,
+                    color = AliaColors.TextSecondary
+                )
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = serviceState.lastHeardText.ifBlank { "Waiting for \"Hey Alia\"..." },
+                    fontSize = 17.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AliaColors.TextPrimary
+                )
+                if (serviceState.lastResponseText.isNotBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(
+                        text = serviceState.lastResponseText,
+                        fontSize = 14.sp,
+                        color = AliaColors.VioletGlow
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(14.dp))
+
+            Button(
+                onClick = onTestAlia,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(50.dp),
+                shape = RoundedCornerShape(14.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                Spacer(modifier = Modifier.width(8.dp))
+                Text("Test Alia (5s Command Window)", fontWeight = FontWeight.SemiBold)
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = "Alia uses ~2-5% battery per day · Phone sleeps normally",
+                fontSize = 12.sp,
+                color = AliaColors.TextSecondary
+            )
+        }
+    }
+}
+
+@Composable
+private fun FirstOpenMicPermissionDialog(onAllowClick: () -> Unit) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.72f))
+            .padding(24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(24.dp))
+                .background(AliaColors.SurfaceCard)
+                .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(24.dp))
+                .padding(24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Mic,
+                contentDescription = null,
+                tint = AliaColors.VioletGlow,
+                modifier = Modifier.size(44.dp)
+            )
+            Spacer(modifier = Modifier.height(14.dp))
+            Text(
+                text = "Offline Microphone Access",
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Bold,
+                color = AliaColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Alia needs mic to listen for Hey Alia offline.",
+                fontSize = 15.sp,
+                color = AliaColors.TextSecondary,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(18.dp))
+            Button(
+                onClick = onAllowClick,
+                modifier = Modifier.fillMaxWidth(),
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Text("Allow Microphone Only")
+            }
+        }
+    }
+}
+
+@Composable
+private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
+    val commands = remember {
+        listOf(
+            "Turn on flashlight" to "Toggles rear camera torch offline",
+            "Turn off flashlight" to "Turns off torch immediately",
+            "What time is it" to "Speaks local phone time offline",
+            "Call Mom" to "Searches contacts & asks Call permission on first use",
+            "Open WhatsApp" to "Launches WhatsApp locally",
+            "Open YouTube" to "Launches YouTube locally",
+            "Open Camera" to "Opens the device camera app",
+            "Set alarm for 6:30 AM" to "Sets alarm & asks Exact Alarm permission on first use"
+        )
+    }
+
+    LazyColumn(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        item {
+            Text(
+                text = "Offline Voice Commands",
+                fontSize = 22.sp,
+                fontWeight = FontWeight.Bold,
+                color = AliaColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Say \"Hey Alia\", wait for the glow, then speak within 5 seconds.",
+                fontSize = 13.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+        }
+        items(commands) { (phrase, desc) ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(AliaColors.SurfaceCard)
+                    .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(16.dp))
+                    .clickable { onRunTestPhrase(phrase) }
+                    .padding(16.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "\"$phrase\"",
+                        fontSize = 15.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AliaColors.TextPrimary
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(text = desc, fontSize = 12.sp, color = AliaColors.TextSecondary)
+                }
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "Test command",
+                    tint = AliaColors.VioletGlow
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsAndBatteryScreen(context: Context) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .padding(20.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp)
+    ) {
+        Text(
+            text = "Settings & Battery Setup",
+            fontSize = 22.sp,
+            fontWeight = FontWeight.Bold,
+            color = AliaColors.TextPrimary
+        )
+
+        // Required offline privacy statement for Play Protect transparency
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(AliaColors.SurfaceCard)
+                .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(16.dp))
+                .padding(16.dp)
+        ) {
+            Text(
+                text = "100% Offline Privacy Guarantee",
+                fontWeight = FontWeight.SemiBold,
+                color = AliaColors.TextPrimary
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "Alia works 100% offline. Your voice never leaves your phone. No internet permission.",
+                fontSize = 13.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = "Alia uses ~2-5% battery per day. Swiping away the notification stops background listening.",
+                fontSize = 12.sp,
+                color = AliaColors.VioletGlow
+            )
+        }
+
+        // 3-step Tecno / Infinix / Itel / Samsung Battery & Cleaner Checklist
+        BatterySetupScreen(context = context)
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/service/AliaListeningService.kt',
+    name: 'AliaListeningService.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'START_STICKY Foreground Service with permanent notification, swipe-away stop deleteIntent, zero screen wakelock, and 2-stage Porcupine -> 5s Vosk pipeline.',
+    content: `package com.alia.assistant.service
+
+import android.Manifest
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.IBinder
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.alia.assistant.MainActivity
+import com.alia.assistant.intent.LocalIntentMatcher
+import com.alia.assistant.voice.VoskCommandRecognizer
+import com.alia.assistant.voice.WakeWordEngine
+import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+
+enum class ListeningPhase {
+    WAKE_LISTENING,
+    COMMAND_WINDOW,
+    STOPPED
+}
+
+object AliaServiceState {
+    sealed class PendingPermission {
+        data class ContactsAndCall(val originalTranscript: String) : PendingPermission()
+        data class ExactAlarm(val originalTranscript: String) : PendingPermission()
+    }
+
+    data class State(
+        val isServiceRunning: Boolean = false,
+        val stoppedByNotificationSwipe: Boolean = false,
+        val phase: ListeningPhase = ListeningPhase.STOPPED,
+        val commandSecondsLeft: Int = 0,
+        val lastHeardText: String = "",
+        val lastResponseText: String = "",
+        val pendingPermissionPrompt: PendingPermission? = null
+    )
+
+    private val _state = MutableStateFlow(State())
+    val state: StateFlow<State> = _state.asStateFlow()
+
+    fun updateState(transform: (State) -> State) {
+        _state.update(transform)
+    }
+
+    fun requestContactsAndCallPermission(transcript: String) {
+        _state.update { it.copy(pendingPermissionPrompt = PendingPermission.ContactsAndCall(transcript)) }
+    }
+
+    fun requestExactAlarmPermission(transcript: String) {
+        _state.update { it.copy(pendingPermissionPrompt = PendingPermission.ExactAlarm(transcript)) }
+    }
+
+    fun clearPendingPermission() {
+        _state.update { it.copy(pendingPermissionPrompt = null) }
+    }
+}
+
+/**
+ * Foreground service that keeps "Hey Alia" wake-word detection active even when the screen is off.
+ *
+ * BATTERY & PLAY PROTECT DESIGN:
+ * - Uses START_STICKY so Android restarts the service if reclaimed under memory pressure.
+ * - Does NOT acquire any screen wakelock—lets the phone sleep normally.
+ * - Runs low-CPU Porcupine wake-word detection continuously (~2-5% battery/day).
+ * - Only runs full offline Vosk speech recognition for 5 seconds after wake word, then sleeps again.
+ * - Attaches a deleteIntent so swiping away the notification cleanly stops background listening.
+ */
+class AliaListeningService : Service() {
+
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private lateinit var wakeWordEngine: WakeWordEngine
+    private lateinit var voskRecognizer: VoskCommandRecognizer
+    private var commandWindowJob: Job? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        createNotificationChannel()
+        wakeWordEngine = WakeWordEngine(
+            context = applicationContext,
+            onWakeWordTriggered = { onWakeWordDetected() }
+        )
+        voskRecognizer = VoskCommandRecognizer(applicationContext)
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP_BY_SWIPE -> {
+                AliaServiceState.updateState {
+                    it.copy(
+                        isServiceRunning = false,
+                        stoppedByNotificationSwipe = true,
+                        phase = ListeningPhase.STOPPED,
+                        commandSecondsLeft = 0
+                    )
+                }
+                stopSelf()
+                return START_NOT_STICKY
+            }
+
+            ACTION_TEST_WAKE_WORD -> {
+                ensureForegroundStarted()
+                onWakeWordDetected()
+                return START_STICKY
+            }
+        }
+
+        // Guard Android 14+ foregroundServiceType="microphone" requirement:
+        // RECORD_AUDIO must already be granted before calling startForeground().
+        val hasMic = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.RECORD_AUDIO
+        ) == PackageManager.PERMISSION_GRANTED
+
+        if (!hasMic) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
+
+        ensureForegroundStarted()
+        startWakeWordLoop()
+        return START_STICKY
+    }
+
+    private fun ensureForegroundStarted() {
+        val notification = buildNotification("Alia is listening... Tap to open")
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            ServiceCompat.startForeground(
+                this,
+                NOTIFICATION_ID,
+                notification,
+                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            )
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+    }
+
+    private fun startWakeWordLoop() {
+        AliaServiceState.updateState {
+            it.copy(
+                isServiceRunning = true,
+                stoppedByNotificationSwipe = false,
+                phase = ListeningPhase.WAKE_LISTENING
+            )
+        }
+        wakeWordEngine.start()
+    }
+
+    /**
+     * PLACEHOLDER / HOOK FOR PORCUPINE WAKE WORD ("Hey Alia"):
+     * Called automatically by WakeWordEngine when Porcupine detects "Hey Alia",
+     * OR called manually when the user taps "Test Alia".
+     *
+     * Important for Tecno/Infinix/Itel MediaTek chipsets:
+     * We explicitly stop Porcupine first so hardware AudioRecord is released before
+     * Vosk opens the 5-second command microphone stream.
+     */
+    fun onWakeWordDetected() {
+        if (commandWindowJob?.isActive == true) return
+
+        commandWindowJob = serviceScope.launch {
+            // 1. Release Porcupine mic handle so budget phones don't fail AudioRecord init
+            wakeWordEngine.stop()
+            delay(80L)
+
+            AliaServiceState.updateState {
+                it.copy(
+                    phase = ListeningPhase.COMMAND_WINDOW,
+                    commandSecondsLeft = 5,
+                    lastHeardText = "Listening...",
+                    lastResponseText = ""
+                )
+            }
+
+            // 2. Countdown UI timer alongside 5-second offline Vosk recognition
+            val countdownJob = launch {
+                for (sec in 5 downTo 1) {
+                    AliaServiceState.updateState { it.copy(commandSecondsLeft = sec) }
+                    delay(1000L)
+                }
+            }
+
+            // 3. Run full offline recognition for at most 5,000ms, then sleep again
+            val heardTranscript = voskRecognizer.listenOnceFor5Seconds()
+            countdownJob.cancel()
+
+            if (!heardTranscript.isNullOrBlank()) {
+                val reply = LocalIntentMatcher.executeCommand(applicationContext, heardTranscript)
+                AliaServiceState.updateState {
+                    it.copy(
+                        lastHeardText = heardTranscript,
+                        lastResponseText = reply
+                    )
+                }
+            } else {
+                AliaServiceState.updateState {
+                    it.copy(
+                        lastHeardText = "No command heard",
+                        lastResponseText = "Returning to low-power standby."
+                    )
+                }
+            }
+
+            // 4. Resume low-power wake-word loop
+            delay(100L)
+            startWakeWordLoop()
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val openIntent = PendingIntent.getActivity(
+            this,
+            0,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        // When user swipes away notification on Android 13/14+, stop listening and explain in UI
+        val swipeDeleteIntent = PendingIntent.getService(
+            this,
+            1,
+            Intent(this, AliaListeningService::class.java).apply { action = ACTION_STOP_BY_SWIPE },
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+
+        return NotificationCompat.Builder(this, CHANNEL_ID)
+            .setContentTitle("Alia Offline Assistant")
+            .setContentText(text)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(openIntent)
+            .setDeleteIntent(swipeDeleteIntent)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .build()
+    }
+
+    private fun createNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(
+                CHANNEL_ID,
+                "Alia Offline Listening",
+                NotificationManager.IMPORTANCE_LOW
+            ).apply {
+                description = "Keeps Hey Alia wake-word detection active offline"
+                setShowBadge(false)
+            }
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    override fun onDestroy() {
+        commandWindowJob?.cancel()
+        voskRecognizer.release()
+        wakeWordEngine.release()
+        serviceScope.cancel()
+        AliaServiceState.updateState {
+            it.copy(isServiceRunning = false, phase = ListeningPhase.STOPPED, commandSecondsLeft = 0)
+        }
+        super.onDestroy()
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    companion object {
+        private const val CHANNEL_ID = "alia_listening_channel"
+        private const val NOTIFICATION_ID = 1001
+        private const val ACTION_STOP_BY_SWIPE = "com.alia.assistant.STOP_BY_SWIPE"
+        private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
+
+        fun start(context: Context) {
+            val intent = Intent(context, AliaListeningService::class.java)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun triggerTestWakeWord(context: Context) {
+            val intent = Intent(context, AliaListeningService::class.java).apply {
+                action = ACTION_TEST_WAKE_WORD
+            }
+            ContextCompat.startForegroundService(context, intent)
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/voice/WakeWordEngine.kt',
+    name: 'WakeWordEngine.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'Active Picovoice Porcupine (4.0.2) manager wired to hey_alia_android.ppn and onWakeWordTriggered(), with clean mic release and safe fallback.',
+    content: `package com.alia.assistant.voice
+
+import ai.picovoice.porcupine.PorcupineException
+import ai.picovoice.porcupine.PorcupineManager
+import ai.picovoice.porcupine.PorcupineManagerCallback
+import android.content.Context
+import android.util.Log
+import com.alia.assistant.BuildConfig
+
+/**
+ * Low-CPU wake-word engine for "Hey Alia" backed by Picovoice Porcupine.
+ *
+ * SETUP TO ACTIVATE ON DEVICE:
+ * 1. Train/download "Hey Alia" keyword from Picovoice Console -> hey_alia_android.ppn
+ * 2. Place it at: app/src/main/assets/hey_alia_android.ppn
+ * 3. Add PICOVOICE_ACCESS_KEY=your_key to local.properties
+ *
+ * NOTE ON ZERO-INTERNET MANIFEST:
+ * Because AndroidManifest.xml removes android.permission.INTERNET, standard free-tier
+ * Picovoice AccessKeys that require periodic online license validation will throw
+ * PorcupineActivationException if offline-only licensing is not enabled. In that case
+ * WakeWordEngine catches the exception safely so the app continues working via "Test Alia".
+ */
+class WakeWordEngine(
+    private val context: Context,
+    private val onWakeWordTriggered: () -> Unit
+) {
+    private var porcupineManager: PorcupineManager? = null
+
+    fun start() {
+        val accessKey = BuildConfig.PICOVOICE_ACCESS_KEY
+        if (accessKey.isBlank() || accessKey == "MISSING_KEY") {
+            Log.i(TAG, "Porcupine AccessKey not set in local.properties; tap 'Test Alia' to test.")
+            return
+        }
+
+        try {
+            if (porcupineManager == null) {
+                val callback = PorcupineManagerCallback { keywordIndex ->
+                    if (keywordIndex == 0) {
+                        onWakeWordTriggered()
+                    }
+                }
+
+                porcupineManager = PorcupineManager.Builder()
+                    .setAccessKey(accessKey)
+                    .setKeywordPath("hey_alia_android.ppn")
+                    .setSensitivity(0.65f)
+                    .build(context, callback)
+            }
+            porcupineManager?.start()
+        } catch (e: PorcupineException) {
+            // Fails gracefully without crashing service if .ppn asset or offline license is absent
+            Log.w(TAG, "Porcupine standby unavailable (\${e.message}). Manual Test Alia remains active.")
+        }
+    }
+
+    fun stop() {
+        try {
+            porcupineManager?.stop()
+        } catch (e: PorcupineException) {
+            Log.w(TAG, "Failed stopping Porcupine cleanly: \${e.message}")
+        }
+    }
+
+    fun release() {
+        try {
+            porcupineManager?.stop()
+            porcupineManager?.delete()
+        } catch (e: PorcupineException) {
+            Log.w(TAG, "Failed deleting Porcupine: \${e.message}")
+        } finally {
+            porcupineManager = null
+        }
+    }
+
+    companion object {
+        private const val TAG = "WakeWordEngine"
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/voice/VoskCommandRecognizer.kt',
+    name: 'VoskCommandRecognizer.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      '5-second offline speech recognizer stub using Vosk offline acoustic model (zero Google online speech APIs) with strict timeout cleanup.',
+    content: `package com.alia.assistant.voice
+
+import android.content.Context
+import android.util.Log
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import org.json.JSONObject
+import org.vosk.Model
+import org.vosk.Recognizer
+import org.vosk.android.RecognitionListener
+import org.vosk.android.SpeechService
+import org.vosk.android.StorageService
+import java.io.IOException
+
+/**
+ * 100% OFFLINE 5-second command window recognizer using Vosk.
+ * Never touches Google online SpeechRecognizer or network sockets.
+ *
+ * Place a compact offline Vosk model (e.g. vosk-model-small-en-us-0.15)
+ * inside app/src/main/assets/model-en-us to enable live offline transcription.
+ */
+class VoskCommandRecognizer(private val context: Context) {
+
+    private var voskModel: Model? = null
+    private var speechService: SpeechService? = null
+
+    suspend fun listenOnceFor5Seconds(): String? = withContext(Dispatchers.IO) {
+        val model = ensureModelLoaded() ?: run {
+            Log.i(TAG, "No offline Vosk model bundled at assets/model-en-us; returning null.")
+            return@withContext null
+        }
+
+        val resultDeferred = CompletableDeferred<String?>()
+
+        try {
+            val recognizer = Recognizer(model, 16000.0f)
+            speechService = SpeechService(recognizer, 16000.0f)
+
+            speechService?.startListening(object : RecognitionListener {
+                override fun onPartialResult(hypothesis: String?) = Unit
+
+                override fun onResult(hypothesis: String?) {
+                    val text = parseVoskText(hypothesis)
+                    if (!text.isNullOrBlank() && !resultDeferred.isCompleted) {
+                        resultDeferred.complete(text)
+                    }
+                }
+
+                override fun onFinalResult(hypothesis: String?) {
+                    val text = parseVoskText(hypothesis)
+                    if (!resultDeferred.isCompleted) {
+                        resultDeferred.complete(text)
+                    }
+                }
+
+                override fun onError(exception: Exception?) {
+                    if (!resultDeferred.isCompleted) resultDeferred.complete(null)
+                }
+
+                override fun onTimeout() {
+                    if (!resultDeferred.isCompleted) resultDeferred.complete(null)
+                }
+            })
+
+            // Strict 5-second energy budget: stop listening immediately after 5,000ms
+            withTimeoutOrNull(5_000L) {
+                resultDeferred.await()
+            }
+        } catch (e: IOException) {
+            Log.w(TAG, "Vosk audio init failed: \${e.message}")
+            null
+        } finally {
+            stopAndReleaseStream()
+        }
+    }
+
+    private suspend fun ensureModelLoaded(): Model? {
+        if (voskModel != null) return voskModel
+        val deferred = CompletableDeferred<Model?>()
+        StorageService.unpack(
+            context,
+            "model-en-us",
+            "model",
+            { model ->
+                voskModel = model
+                deferred.complete(model)
+            },
+            { exception ->
+                Log.w(TAG, "Vosk unpack skipped: \${exception.message}")
+                deferred.complete(null)
+            }
+        )
+        return deferred.await()
+    }
+
+    private fun parseVoskText(json: String?): String? {
+        if (json.isNullOrBlank()) return null
+        return runCatching {
+            JSONObject(json).optString("text").trim().takeIf { it.isNotEmpty() }
+        }.getOrNull()
+    }
+
+    private fun stopAndReleaseStream() {
+        runCatching {
+            speechService?.stop()
+            speechService?.shutdown()
+        }
+        speechService = null
+    }
+
+    fun release() {
+        stopAndReleaseStream()
+        runCatching { voskModel?.close() }
+        voskModel = null
+    }
+
+    companion object {
+        private const val TAG = "VoskCommandRecognizer"
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/intent/LocalIntentMatcher.kt',
+    name: 'LocalIntentMatcher.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'Deterministic 100% offline command parser & Android executor (Flashlight, Time, Call Contact, WhatsApp/YouTube/Camera, Exact Alarm) with progressive permission checks.',
+    content: `package com.alia.assistant.intent
+
+import android.Manifest
+import android.app.AlarmManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.hardware.camera2.CameraCharacteristics
+import android.hardware.camera2.CameraManager
+import android.net.Uri
+import android.os.Build
+import android.provider.AlarmClock
+import android.provider.ContactsContract
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
+import com.alia.assistant.service.AliaServiceState
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+/**
+ * 100% offline intent matcher and device action executor.
+ * Uses local string matching only—no cloud LLM, no Google Speech API.
+ */
+object LocalIntentMatcher {
+
+    fun executeCommand(context: Context, rawTranscript: String): String {
+        val cleaned = rawTranscript
+            .trim()
+            .replace(Regex("^(hey\\\\s+alia|alia)[,\\\\s]*", RegexOption.IGNORE_CASE), "")
+            .trim()
+        val lower = cleaned.lowercase(Locale.getDefault())
+
+        return when {
+            lower.contains("turn on") && (lower.contains("flashlight") || lower.contains("torch")) -> {
+                toggleFlashlight(context, true)
+            }
+
+            lower.contains("turn off") && (lower.contains("flashlight") || lower.contains("torch")) -> {
+                toggleFlashlight(context, false)
+            }
+
+            lower.contains("what time") || lower == "time" || lower.contains("current time") -> {
+                val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+                "It is \$formatted"
+            }
+
+            lower.startsWith("call ") -> {
+                val contactQuery = cleaned.removeRange(0, 5).trim()
+                handleCallContact(context, rawTranscript, contactQuery)
+            }
+
+            lower.contains("open whatsapp") -> launchPackage(context, "com.whatsapp", "WhatsApp")
+
+            lower.contains("open youtube") -> launchPackage(context, "com.google.android.youtube", "YouTube")
+
+            lower.contains("open camera") -> openCamera(context)
+
+            lower.contains("alarm") -> handleSetAlarm(context, rawTranscript, lower)
+
+            else -> "Heard \"\$cleaned\" — try \"Turn on flashlight\", \"What time is it\", or \"Call Mom\"."
+        }
+    }
+
+    private fun toggleFlashlight(context: Context, enable: Boolean): String {
+        val cameraManager = context.getSystemService(Context.CAMERA_SERVICE) as CameraManager
+        return runCatching {
+            val backCameraId = cameraManager.cameraIdList.firstOrNull { id ->
+                val chars = cameraManager.getCameraCharacteristics(id)
+                chars.get(CameraCharacteristics.FLASH_INFO_AVAILABLE) == true &&
+                    chars.get(CameraCharacteristics.LENS_FACING) == CameraCharacteristics.LENS_FACING_BACK
+            } ?: cameraManager.cameraIdList.first()
+
+            cameraManager.setTorchMode(backCameraId, enable)
+            if (enable) "Flashlight turned on" else "Flashlight turned off"
+        }.getOrElse {
+            "Flashlight unavailable on this device"
+        }
+    }
+
+    private fun handleCallContact(context: Context, original: String, nameQuery: String): String {
+        val hasContacts = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.READ_CONTACTS
+        ) == PackageManager.PERMISSION_GRANTED
+        val hasCall = ContextCompat.checkSelfPermission(
+            context,
+            Manifest.permission.CALL_PHONE
+        ) == PackageManager.PERMISSION_GRANTED
+
+        // Ask Contacts + Phone ONLY when user actually says "Call [name]"
+        if (!hasContacts || !hasCall) {
+            AliaServiceState.requestContactsAndCallPermission(original)
+            return "Please allow Contacts & Phone access to call \$nameQuery."
+        }
+
+        val phoneNumber = findContactPhoneNumber(context, nameQuery)
+            ?: return "No contact found matching \"\$nameQuery\"."
+
+        val callIntent = Intent(Intent.ACTION_CALL).apply {
+            data = Uri.parse("tel:\$phoneNumber")
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        context.startActivity(callIntent)
+        return "Calling \$nameQuery (\$phoneNumber)"
+    }
+
+    private fun findContactPhoneNumber(context: Context, nameQuery: String): String? {
+        val projection = arrayOf(
+            ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME,
+            ContactsContract.CommonDataKinds.Phone.NUMBER
+        )
+        context.contentResolver.query(
+            ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+            projection,
+            "\${ContactsContract.CommonDataKinds.Phone.DISPLAY_NAME} LIKE ?",
+            arrayOf("%\$nameQuery%"),
+            null
+        )?.use { cursor ->
+            if (cursor.moveToFirst()) {
+                return cursor.getString(1)
+            }
+        }
+        return null
+    }
+
+    private fun launchPackage(context: Context, pkg: String, label: String): String {
+        val intent = context.packageManager.getLaunchIntentForPackage(pkg)
+            ?: return "\$label is not installed on this phone."
+        intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        context.startActivity(intent)
+        return "Opening \$label"
+    }
+
+    private fun openCamera(context: Context): String {
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            "Opening Camera"
+        }.getOrElse {
+            "No camera app found"
+        }
+    }
+
+    private fun handleSetAlarm(context: Context, original: String, lower: String): String {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+            if (!alarmManager.canScheduleExactAlarms()) {
+                AliaServiceState.requestExactAlarmPermission(original)
+                return "Please allow exact alarms to set your alarm."
+            }
+        }
+
+        val regex = Regex("""(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?""", RegexOption.IGNORE_CASE)
+        val match = regex.find(lower)
+        var hour = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 7
+        val minute = match?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
+        val meridiem = match?.groupValues?.getOrNull(3)?.lowercase() ?: ""
+
+        if (meridiem == "pm" && hour < 12) hour += 12
+        if (meridiem == "am" && hour == 12) hour = 0
+
+        val alarmIntent = Intent(AlarmClock.ACTION_SET_ALARM).apply {
+            putExtra(AlarmClock.EXTRA_HOUR, hour.coerceIn(0, 23))
+            putExtra(AlarmClock.EXTRA_MINUTES, minute.coerceIn(0, 59))
+            putExtra(AlarmClock.EXTRA_MESSAGE, "Alia Offline Alarm")
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+
+        return runCatching {
+            context.startActivity(alarmIntent)
+            val paddedMin = minute.toString().padStart(2, '0')
+            "Alarm set for \$hour:\$paddedMin"
+        }.getOrElse {
+            "Clock app unavailable to set alarm"
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/ui/BatterySetupScreen.kt',
+    name: 'BatterySetupScreen.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      '3-step Tecno, Infinix, Itel, Samsung, Phone Master & HiOS Cleaner setup checklist opening Android battery and App Settings.',
+    content: `package com.alia.assistant.ui
+
+import android.content.Context
+import android.content.Intent
+import android.net.Uri
+import android.os.PowerManager
+import android.provider.Settings
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material3.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+
+/**
+ * Prevents aggressive OEM task killers (Tecno, Infinix, Itel, Samsung, Phone Master,
+ * HiOS Cleaner) from terminating AliaListeningService overnight.
+ */
+@Composable
+fun BatterySetupScreen(context: Context) {
+    val prefs = remember { context.getSharedPreferences("alia_battery_setup", Context.MODE_PRIVATE) }
+    val powerManager = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
+
+    var step1Done by remember {
+        mutableStateOf(powerManager.isIgnoringBatteryOptimizations(context.packageName))
+    }
+    var step2Done by remember { mutableStateOf(prefs.getBoolean("step2_autostart", false)) }
+    var step3Done by remember { mutableStateOf(prefs.getBoolean("step3_cleaner", false)) }
+
+    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        BatteryStepCard(
+            stepTitle = "Step 1: Battery Optimization",
+            description = "Set Alia to Unrestricted / Don't optimize",
+            completed = step1Done,
+            buttonLabel = "Open Battery Optimization",
+            onActionClick = {
+                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                    data = Uri.parse("package:\${context.packageName}")
+                }
+                context.startActivity(intent)
+                step1Done = true
+            }
+        )
+
+        BatteryStepCard(
+            stepTitle = "Step 2: Auto-start",
+            description = "For Tecno/Infinix: Go to Settings > App Management > Alia > Auto-start > ON",
+            completed = step2Done,
+            buttonLabel = "Open App Settings",
+            onActionClick = {
+                openAppDetailsSettings(context)
+                step2Done = true
+                prefs.edit().putBoolean("step2_autostart", true).apply()
+            }
+        )
+
+        BatteryStepCard(
+            stepTitle = "Step 3: Cleaner Whitelist",
+            description = "For Phone Master / HiOS Cleaner: Add Alia to Whitelist / Don't clean, otherwise it will kill Alia at 2am",
+            completed = step3Done,
+            buttonLabel = "Open App Settings",
+            onActionClick = {
+                openAppDetailsSettings(context)
+                step3Done = true
+                prefs.edit().putBoolean("step3_cleaner", true).apply()
+            }
+        )
+    }
+}
+
+private fun openAppDetailsSettings(context: Context) {
+    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+        data = Uri.parse("package:\${context.packageName}")
+    }
+    context.startActivity(intent)
+}
+
+@Composable
+private fun BatteryStepCard(
+    stepTitle: String,
+    description: String,
+    completed: Boolean,
+    buttonLabel: String,
+    onActionClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .background(AliaColors.SurfaceCard)
+            .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(16.dp))
+            .padding(16.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = stepTitle,
+                fontSize = 15.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = AliaColors.TextPrimary
+            )
+            if (completed) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Completed",
+                    tint = Color(0xFF22C55E)
+                )
+            }
+        }
+        Spacer(modifier = Modifier.height(6.dp))
+        Text(text = description, fontSize = 13.sp, color = AliaColors.TextSecondary)
+        Spacer(modifier = Modifier.height(12.dp))
+        Button(
+            onClick = onActionClick,
+            colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+        ) {
+            Text(buttonLabel)
+        }
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/ui/AliaTheme.kt',
+    name: 'AliaTheme.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary: 'Deep obsidian purple Material 3 Jetpack Compose theme tokens.',
+    content: `package com.alia.assistant.ui
+
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.graphics.Color
+
+object AliaColors {
+    val ObsidianBg = Color(0xFF0E091A)
+    val SurfaceCard = Color(0xFF171128)
+    val BorderHairline = Color(0xFF261D40)
+    val VioletAccent = Color(0xFF8B5CF6)
+    val VioletGlow = Color(0xFFA78BFA)
+    val TextPrimary = Color(0xFFF3F0FF)
+    val TextSecondary = Color(0xFFA69CC4)
+}
+
+private val AliaDarkScheme = darkColorScheme(
+    primary = AliaColors.VioletAccent,
+    secondary = AliaColors.VioletGlow,
+    background = AliaColors.ObsidianBg,
+    surface = AliaColors.SurfaceCard,
+    onPrimary = Color.White,
+    onBackground = AliaColors.TextPrimary,
+    onSurface = AliaColors.TextPrimary
+)
+
+@Composable
+fun AliaTheme(content: @Composable () -> Unit) {
+    MaterialTheme(
+        colorScheme = AliaDarkScheme,
+        content = content
+    )
+}
+`,
+  },
+  {
+    path: 'app/build.gradle.kts',
+    name: 'app/build.gradle.kts',
+    category: 'gradle',
+    language: 'gradle',
+    summary:
+      'Android 8.0+ (API 26) config with Compose BOM, Porcupine 4.0.2, Vosk offline SDK, local.properties key injection, and release keystore signing.',
+    content: `import java.util.Properties
+
+plugins {
+    id("com.android.application")
+    id("org.jetbrains.kotlin.android")
+}
+
+val localProps = Properties().apply {
+    val file = rootProject.file("local.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+
+val keystoreProps = Properties().apply {
+    val file = rootProject.file("keystore.properties")
+    if (file.exists()) file.inputStream().use { load(it) }
+}
+
+android {
+    namespace = "com.alia.assistant"
+    compileSdk = 34
+
+    defaultConfig {
+        applicationId = "com.alia.assistant"
+        minSdk = 26 // Android 8.0 Oreo+ for broad Tecno, Infinix, Itel, and Samsung support
+        targetSdk = 34
+        versionCode = 1
+        versionName = "1.0.0"
+
+        val picovoiceKey = localProps.getProperty("PICOVOICE_ACCESS_KEY", "MISSING_KEY")
+        buildConfigField("String", "PICOVOICE_ACCESS_KEY", "\\"\$picovoiceKey\\"")
+    }
+
+    signingConfigs {
+        create("release") {
+            if (keystoreProps.containsKey("storeFile")) {
+                storeFile = rootProject.file(keystoreProps.getProperty("storeFile"))
+                storePassword = keystoreProps.getProperty("storePassword")
+                keyAlias = keystoreProps.getProperty("keyAlias")
+                keyPassword = keystoreProps.getProperty("keyPassword")
+            }
+        }
+    }
+
+    buildTypes {
+        release {
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro"
+            )
+            signingConfig = signingConfigs.getByName("release")
+        }
+    }
+
+    buildFeatures {
+        compose = true
+        buildConfig = true
+    }
+
+    composeOptions {
+        kotlinCompilerExtensionVersion = "1.5.14"
+    }
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    kotlinOptions {
+        jvmTarget = "17"
+    }
+}
+
+dependencies {
+    val composeBom = platform("androidx.compose:compose-bom:2024.06.00")
+    implementation(composeBom)
+
+    implementation("androidx.core:core-ktx:1.13.1")
+    implementation("androidx.activity:activity-compose:1.9.0")
+    implementation("androidx.compose.ui:ui")
+    implementation("androidx.compose.material3:material3")
+    implementation("androidx.compose.material:material-icons-extended")
+    implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.8.1")
+
+    // Active Picovoice Porcupine wake-word engine ("Hey Alia")
+    implementation("ai.picovoice:porcupine-android:4.0.2")
+
+    // 100% offline Vosk speech recognizer for the 5-second command window
+    implementation("com.alphacephei:vosk-android:0.3.47")
+}
+`,
+  },
+  {
+    path: 'build.gradle.kts',
+    name: 'build.gradle.kts (Root)',
+    category: 'gradle',
+    language: 'gradle',
+    summary: 'Top-level Gradle build configuration.',
+    content: `plugins {
+    id("com.android.application") version "8.5.0" apply false
+    id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+}
+`,
+  },
+  {
+    path: 'settings.gradle.kts',
+    name: 'settings.gradle.kts',
+    category: 'gradle',
+    language: 'gradle',
+    summary: 'Gradle repositories including Maven Central for Porcupine and Vosk.',
+    content: `pluginManagement {
+    repositories {
+        google()
+        mavenCentral()
+        gradlePluginPortal()
+    }
+}
+
+dependencyResolutionManagement {
+    repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+rootProject.name = "AliaOfflineAssistant"
+include(":app")
+`,
+  },
+  {
+    path: 'app/proguard-rules.pro',
+    name: 'proguard-rules.pro',
+    category: 'gradle',
+    language: 'properties',
+    summary: 'Keep rules for Porcupine JNI and Vosk offline recognizer in release builds.',
+    content: `-keep class ai.picovoice.porcupine.** { *; }
+-keep class org.vosk.** { *; }
+-keep class com.sun.jna.** { *; }
+`,
+  },
+  {
+    path: 'local.properties.example',
+    name: 'local.properties.example',
+    category: 'gradle',
+    language: 'properties',
+    summary: 'Template for supplying your Picovoice AccessKey locally without committing secrets.',
+    content: `# Copy to local.properties (never commit real keys)
+PICOVOICE_ACCESS_KEY=YOUR_PICOVOICE_ACCESS_KEY
+`,
+  },
+  {
+    path: 'keystore.properties.example',
+    name: 'keystore.properties.example',
+    category: 'gradle',
+    language: 'properties',
+    summary: 'Release signing template to sign Alia cleanly for Play Protect.',
+    content: `# Copy to keystore.properties to build signed release APKs for Play Protect
+storeFile=alia-release.jks
+storePassword=CHANGE_ME
+keyAlias=alia
+keyPassword=CHANGE_ME
+`,
+  },
+  {
+    path: 'README.md',
+    name: 'README.md',
+    category: 'docs',
+    language: 'markdown',
+    summary: 'Step-by-step Android Studio build, Porcupine .ppn, Vosk offline model, and release signing guide.',
+    content: `# Alia — 100% Offline Android Voice Assistant
+
+## Architecture Highlights
+- **Zero INTERNET permission**: \`AndroidManifest.xml\` explicitly removes \`android.permission.INTERNET\` via \`tools:node="remove"\`.
+- **Two-Stage Low Battery Pipeline**:
+  1. \`AliaListeningService\` (\`START_STICKY\`, \`foregroundServiceType="microphone"\`, zero screen wakelocks) runs \`WakeWordEngine\` (Porcupine) continuously.
+  2. When \`onWakeWordDetected()\` fires, Porcupine stops briefly to free the microphone, \`VoskCommandRecognizer\` opens for a strict **5-second** command window, \`LocalIntentMatcher\` executes the command locally, and the service returns to sleep.
+- **Progressive One-by-One Permissions**:
+  - First launch requests **only** \`RECORD_AUDIO\`.
+  - \`READ_CONTACTS\` + \`CALL_PHONE\` are requested only when saying \`"Call [contact]"\`.
+  - \`SCHEDULE_EXACT_ALARM\` is requested only when setting an alarm.
+
+## Before Building in Android Studio
+1. Copy \`local.properties.example\` to \`local.properties\` and set \`PICOVOICE_ACCESS_KEY\`.
+2. Download your \`hey_alia_android.ppn\` wake-word file from Picovoice Console and place it at \`app/src/main/assets/hey_alia_android.ppn\`.
+3. Download \`vosk-model-small-en-us-0.15\` and place its contents inside \`app/src/main/assets/model-en-us/\`.
+4. Copy \`keystore.properties.example\` to \`keystore.properties\` and generate a release keystore (\`keytool -genkeypair ...\`) so Google Play Protect recognizes your signed release APK.
+`,
+  },
+];

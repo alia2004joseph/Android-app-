@@ -1,0 +1,6 @@
+{
+  "name": "Alia — Offline Voice Assistant",
+  "description": "100% offline Android voice assistant built with Kotlin, Jetpack Compose, Porcupine wake-word detection, and zero internet permission.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
