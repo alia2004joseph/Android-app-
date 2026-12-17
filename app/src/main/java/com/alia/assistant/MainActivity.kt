@@ -355,7 +355,7 @@ private fun AssistantScreen(
                     serviceState.phase == ListeningPhase.COMMAND_WINDOW ->
                         "Listening for command... (${serviceState.commandSecondsLeft}s)"
                     serviceState.isServiceRunning ->
-                        "Say "Hey Alia" · 100% offline"
+                        "Say \"Hey Alia\" · 100% offline"
                     else -> "Standby · Tap Test Alia or Start Service"
                 },
                 fontSize = 14.sp,
@@ -382,7 +382,7 @@ private fun AssistantScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "If you swipe away the "Alia is listening..." notification, Android stops background wake-word listening. Tap below to resume.",
+                    text = "If you swipe away the \"Alia is listening...\" notification, Android stops background wake-word listening. Tap below to resume.",
                     fontSize = 13.sp,
                     color = AliaColors.TextSecondary,
                     textAlign = TextAlign.Center
@@ -460,7 +460,7 @@ private fun AssistantScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = serviceState.lastHeardText.ifBlank { "Waiting for "Hey Alia"..." },
+                    text = serviceState.lastHeardText.ifBlank { "Waiting for \"Hey Alia\"..." },
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AliaColors.TextPrimary
@@ -580,7 +580,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say "Hey Alia", wait for the glow, then speak within 5 seconds.",
+                text = "Say \"Hey Alia\", wait for the glow, then speak within 5 seconds.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -600,7 +600,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = ""$phrase"",
+                        text = "\"$phrase\"",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AliaColors.TextPrimary

@@ -58,7 +58,7 @@ object LocalIntentMatcher {
 
             lower.contains("alarm") -> handleSetAlarm(context, rawTranscript, lower)
 
-            else -> "Heard "$cleaned" — try "Turn on flashlight", "What time is it", or "Call Mom"."
+            else -> "Heard \"$cleaned\" — try \"Turn on flashlight\", \"What time is it\", or \"Call Mom\"."
         }
     }
 
@@ -95,7 +95,7 @@ object LocalIntentMatcher {
         }
 
         val phoneNumber = findContactPhoneNumber(context, nameQuery)
-            ?: return "No contact found matching "$nameQuery"."
+            ?: return "No contact found matching \"$nameQuery\"."
 
         val callIntent = Intent(Intent.ACTION_CALL).apply {
             data = Uri.parse("tel:$phoneNumber")

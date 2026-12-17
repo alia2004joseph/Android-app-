@@ -45,7 +45,14 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log || {
+            grep -E "^e: |FAILURE:|What went wrong|Caused by:|Execution failed" -A 3 build.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4

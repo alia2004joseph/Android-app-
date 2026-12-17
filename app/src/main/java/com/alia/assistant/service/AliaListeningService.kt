@@ -135,7 +135,7 @@ class AliaListeningService : Service() {
 
     private fun ensureForegroundStarted() {
         val notification = buildNotification("Alia is listening... Tap to open")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,

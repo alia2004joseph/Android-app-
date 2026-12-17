@@ -450,7 +450,7 @@ private fun AssistantScreen(
                     serviceState.phase == ListeningPhase.COMMAND_WINDOW ->
                         "Listening for command... (\${serviceState.commandSecondsLeft}s)"
                     serviceState.isServiceRunning ->
-                        "Say \"Hey Alia\" · 100% offline"
+                        "Say \\"Hey Alia\\" · 100% offline"
                     else -> "Standby · Tap Test Alia or Start Service"
                 },
                 fontSize = 14.sp,
@@ -477,7 +477,7 @@ private fun AssistantScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "If you swipe away the \"Alia is listening...\" notification, Android stops background wake-word listening. Tap below to resume.",
+                    text = "If you swipe away the \\"Alia is listening...\\" notification, Android stops background wake-word listening. Tap below to resume.",
                     fontSize = 13.sp,
                     color = AliaColors.TextSecondary,
                     textAlign = TextAlign.Center
@@ -555,7 +555,7 @@ private fun AssistantScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = serviceState.lastHeardText.ifBlank { "Waiting for \"Hey Alia\"..." },
+                    text = serviceState.lastHeardText.ifBlank { "Waiting for \\"Hey Alia\\"..." },
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AliaColors.TextPrimary
@@ -675,7 +675,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \"Hey Alia\", wait for the glow, then speak within 5 seconds.",
+                text = "Say \\"Hey Alia\\", wait for the glow, then speak within 5 seconds.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -695,7 +695,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             ) {
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
-                        text = "\"$phrase\"",
+                        text = "\\"$phrase\\"",
                         fontSize = 15.sp,
                         fontWeight = FontWeight.SemiBold,
                         color = AliaColors.TextPrimary
@@ -906,7 +906,7 @@ class AliaListeningService : Service() {
 
     private fun ensureForegroundStarted() {
         val notification = buildNotification("Alia is listening... Tap to open")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             ServiceCompat.startForeground(
                 this,
                 NOTIFICATION_ID,
@@ -1439,7 +1439,7 @@ object LocalIntentMatcher {
 
             lower.contains("alarm") -> handleSetAlarm(context, rawTranscript, lower)
 
-            else -> "Heard \"\$cleaned\" — try \"Turn on flashlight\", \"What time is it\", or \"Call Mom\"."
+            else -> "Heard \\"\$cleaned\\" — try \\"Turn on flashlight\\", \\"What time is it\\", or \\"Call Mom\\"."
         }
     }
 
@@ -1476,7 +1476,7 @@ object LocalIntentMatcher {
         }
 
         val phoneNumber = findContactPhoneNumber(context, nameQuery)
-            ?: return "No contact found matching \"\$nameQuery\"."
+            ?: return "No contact found matching \\"\$nameQuery\\"."
 
         val callIntent = Intent(Intent.ACTION_CALL).apply {
             data = Uri.parse("tel:\$phoneNumber")
@@ -1968,7 +1968,14 @@ jobs:
           gradle-version: '8.7'
 
       - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log || {
+            grep -E "^e: |FAILURE:|What went wrong|Caused by:|Execution failed" -A 3 build.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          }
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
