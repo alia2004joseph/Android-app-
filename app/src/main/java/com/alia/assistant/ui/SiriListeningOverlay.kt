@@ -35,20 +35,20 @@ class SiriListeningOverlay(private val context: Context) {
     private var pulseAnimator: ObjectAnimator? = null
     private val autoDismissRunnable = Runnable { dismissInternal() }
 
-    fun showListening(secondsLeft: Int, partialText: String) {
+    fun showListening(partialText: String = "Say a command...") {
         mainHandler.post {
             mainHandler.removeCallbacks(autoDismissRunnable)
             if (!Settings.canDrawOverlays(context)) return@post
             ensureViewAdded()
-            titleView?.text = "Alia is listening · ${secondsLeft}s"
+            titleView?.text = "Alia is listening..."
             subtitleView?.text = partialText
         }
     }
 
-    fun updateListening(secondsLeft: Int, partialText: String) {
+    fun updateListening(partialText: String) {
         mainHandler.post {
             if (rootView == null) return@post
-            titleView?.text = "Alia is listening · ${secondsLeft}s"
+            titleView?.text = "Alia is listening..."
             subtitleView?.text = partialText
         }
     }

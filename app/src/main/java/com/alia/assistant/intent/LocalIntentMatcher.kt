@@ -64,7 +64,29 @@ object LocalIntentMatcher {
         "ninety" to 90
     )
 
+    private data class MatchOutcome(val reply: String, val matchedAction: Boolean)
+
+    fun executeBestMatch(context: Context, candidates: List<String>): Pair<String, String> {
+        val distinct = candidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (distinct.isEmpty()) return "" to "Yes, I am listening."
+
+        var fallbackOutcome: MatchOutcome? = null
+        for (candidate in distinct) {
+            val outcome = matchInternal(context, candidate)
+            if (outcome.matchedAction) {
+                return candidate to outcome.reply
+            }
+            if (fallbackOutcome == null) fallbackOutcome = outcome
+        }
+        val first = distinct.first()
+        return first to (fallbackOutcome?.reply ?: matchInternal(context, first).reply)
+    }
+
     fun executeCommand(context: Context, rawTranscript: String): String {
+        return matchInternal(context, rawTranscript).reply
+    }
+
+    private fun matchInternal(context: Context, rawTranscript: String): MatchOutcome {
         val cleaned = rawTranscript
             .trim()
             .replace(Regex("^(hey\\s+alia|hi\\s+alia|ok\\s+alia|alia)[,\\s]*", RegexOption.IGNORE_CASE), "")
@@ -72,56 +94,75 @@ object LocalIntentMatcher {
         val lower = cleaned.lowercase(Locale.getDefault())
 
         if (lower.isBlank()) {
-            return "Yes, I am listening."
+            return MatchOutcome("Yes, I am listening.", false)
         }
 
-        // 1. Lights / Flashlight / Torch (supports "lights on", "lights off", "turn on the light", "dark here")
-        val mentionsLight = Regex("""\b(light|lights|flashlight|torch|lamp)\b""").containsMatchIn(lower)
+        // 1. Lights / Flashlight / Torch (includes Vosk phonetic safeguards like "lights of" / "light zone")
+        val mentionsLight = Regex("""\b(light|lights|flashlight|flashlights|torch|lamp)\b""").containsMatchIn(lower) ||
+            lower.contains("flash light")
         val wantsOn = Regex("""\b(turn on|switch on|put on|on|enable|open|need|shine)\b""").containsMatchIn(lower)
         val wantsOff = Regex("""\b(turn off|switch off|put off|shut off|off|disable|kill|close|stop)\b""").containsMatchIn(lower)
 
-        if ((mentionsLight && wantsOff) || lower.contains("lights off") || lower.contains("light off") || lower.contains("torch off")) {
-            return toggleFlashlight(context, false)
+        if (
+            (mentionsLight && wantsOff) ||
+            lower.contains("lights off") ||
+            lower.contains("light off") ||
+            lower.contains("lights of") ||
+            lower.contains("light of") ||
+            lower.contains("torch off") ||
+            lower.contains("turn it off")
+        ) {
+            return MatchOutcome(toggleFlashlight(context, false), true)
         }
-        if ((mentionsLight && wantsOn) || lower.contains("lights on") || lower.contains("light on") || lower.contains("torch on") || lower.contains("dark here") || lower.contains("dark in here") || lower.contains("can't see")) {
-            return toggleFlashlight(context, true)
+        if (
+            (mentionsLight && wantsOn) ||
+            lower.contains("lights on") ||
+            lower.contains("light on") ||
+            lower.contains("light zone") ||
+            lower.contains("torch on") ||
+            lower.contains("turn it on") ||
+            lower.contains("dark here") ||
+            lower.contains("dark in here") ||
+            lower.contains("can't see")
+        ) {
+            return MatchOutcome(toggleFlashlight(context, true), true)
         }
         if (lower == "flashlight" || lower == "torch" || lower == "light" || lower == "lights") {
-            return toggleFlashlight(context, !torchEnabledState)
+            return MatchOutcome(toggleFlashlight(context, !torchEnabledState), true)
         }
 
         // 2. Time & Date
         if (lower.contains("what time") || lower == "time" || lower.contains("current time") || lower.contains("tell me the time") || lower.contains("what's the time")) {
             val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
-            return "It is $formatted"
+            return MatchOutcome("It is $formatted", true)
         }
         if (lower.contains("what day") || lower.contains("today's date") || lower.contains("what is the date") || lower.contains("what date") || lower == "date" || lower == "today") {
             val formatted = SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(Date())
-            return "Today is $formatted"
+            return MatchOutcome("Today is $formatted", true)
         }
 
         // 3. Battery status (offline)
         if (lower.contains("battery") || lower.contains("charge left") || lower.contains("power left") || lower.contains("charging")) {
-            return readBatteryStatus(context)
+            return MatchOutcome(readBatteryStatus(context), true)
         }
 
         // 4. Volume & Mute controls
         if (lower.contains("unmute") || lower.contains("sound on")) {
-            return adjustMediaVolume(context, AudioManager.ADJUST_UNMUTE, "Media volume unmuted")
+            return MatchOutcome(adjustMediaVolume(context, AudioManager.ADJUST_UNMUTE, "Media volume unmuted"), true)
         }
         if (lower.contains("mute") || lower.contains("silent") || lower.contains("quiet mode")) {
-            return adjustMediaVolume(context, AudioManager.ADJUST_MUTE, "Media volume muted")
+            return MatchOutcome(adjustMediaVolume(context, AudioManager.ADJUST_MUTE, "Media volume muted"), true)
         }
         if (lower.contains("volume up") || lower.contains("louder") || lower.contains("increase volume") || lower.contains("turn up") || lower.contains("raise volume")) {
-            return adjustMediaVolume(context, AudioManager.ADJUST_RAISE, "Volume turned up")
+            return MatchOutcome(adjustMediaVolume(context, AudioManager.ADJUST_RAISE, "Volume turned up"), true)
         }
         if (lower.contains("volume down") || lower.contains("quieter") || lower.contains("softer") || lower.contains("decrease volume") || lower.contains("lower volume") || lower.contains("turn down")) {
-            return adjustMediaVolume(context, AudioManager.ADJUST_LOWER, "Volume turned down")
+            return MatchOutcome(adjustMediaVolume(context, AudioManager.ADJUST_LOWER, "Volume turned down"), true)
         }
 
         // 5. Timers
         if (lower.contains("timer") || lower.contains("countdown") || lower.contains("remind me in")) {
-            return handleSetTimer(context, lower)
+            return MatchOutcome(handleSetTimer(context, lower), true)
         }
 
         // 6. Phone calls
@@ -129,60 +170,63 @@ object LocalIntentMatcher {
             val contactQuery = cleaned
                 .replace(Regex("^(please\\s+)?(call|dial|phone|ring)\\s+(my\\s+|the\\s+)?", RegexOption.IGNORE_CASE), "")
                 .trim()
-            return handleCallContact(context, rawTranscript, contactQuery)
+            return MatchOutcome(handleCallContact(context, rawTranscript, contactQuery), true)
         }
 
         // 7. Alarms
         if (lower.contains("alarm") || lower.contains("wake me")) {
-            return handleSetAlarm(context, rawTranscript, lower)
+            return MatchOutcome(handleSetAlarm(context, rawTranscript, lower), true)
         }
 
         // 8. Apps & Quick System Shortcuts
-        if (lower.contains("whatsapp")) return launchPackage(context, "com.whatsapp", "WhatsApp")
-        if (lower.contains("youtube")) return launchPackage(context, "com.google.android.youtube", "YouTube")
-        if (lower.contains("camera") || lower.contains("take a photo") || lower.contains("selfie")) return openCamera(context)
+        if (lower.contains("whatsapp")) return MatchOutcome(launchPackage(context, "com.whatsapp", "WhatsApp"), true)
+        if (lower.contains("youtube")) return MatchOutcome(launchPackage(context, "com.google.android.youtube", "YouTube"), true)
+        if (lower.contains("camera") || lower.contains("take a photo") || lower.contains("selfie")) return MatchOutcome(openCamera(context), true)
         if (lower.contains("message") || lower.contains("sms") || lower.contains("texts")) {
-            return launchCategory(context, Intent.CATEGORY_APP_MESSAGING, "Messages")
+            return MatchOutcome(launchCategory(context, Intent.CATEGORY_APP_MESSAGING, "Messages"), true)
         }
         if (lower.contains("calculator")) {
-            return launchCategory(context, Intent.CATEGORY_APP_CALCULATOR, "Calculator")
+            return MatchOutcome(launchCategory(context, Intent.CATEGORY_APP_CALCULATOR, "Calculator"), true)
         }
         if (lower.contains("gallery") || lower.contains("photos")) {
-            return launchCategory(context, Intent.CATEGORY_APP_GALLERY, "Gallery")
+            return MatchOutcome(launchCategory(context, Intent.CATEGORY_APP_GALLERY, "Gallery"), true)
         }
         if (lower.contains("music")) {
-            return launchCategory(context, Intent.CATEGORY_APP_MUSIC, "Music")
+            return MatchOutcome(launchCategory(context, Intent.CATEGORY_APP_MUSIC, "Music"), true)
         }
         if (lower.contains("wifi") || lower.contains("wi-fi")) {
-            return launchAction(context, Settings.ACTION_WIFI_SETTINGS, "Wi-Fi Settings")
+            return MatchOutcome(launchAction(context, Settings.ACTION_WIFI_SETTINGS, "Wi-Fi Settings"), true)
         }
         if (lower.contains("bluetooth")) {
-            return launchAction(context, Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth Settings")
+            return MatchOutcome(launchAction(context, Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth Settings"), true)
         }
         if (lower.contains("settings")) {
-            return launchAction(context, Settings.ACTION_SETTINGS, "Settings")
+            return MatchOutcome(launchAction(context, Settings.ACTION_SETTINGS, "Settings"), true)
         }
         if (lower.contains("clock")) {
-            return launchAction(context, AlarmClock.ACTION_SHOW_ALARMS, "Clock")
+            return MatchOutcome(launchAction(context, AlarmClock.ACTION_SHOW_ALARMS, "Clock"), true)
         }
         if (lower == "phone" || lower.contains("open phone") || lower.contains("dialer")) {
-            return launchAction(context, Intent.ACTION_DIAL, "Phone")
+            return MatchOutcome(launchAction(context, Intent.ACTION_DIAL, "Phone"), true)
         }
 
         // 9. Quick offline math
-        trySolveOfflineMath(lower)?.let { return it }
+        trySolveOfflineMath(lower)?.let { return MatchOutcome(it, true) }
 
         // 10. Friendly everyday conversational replies
         if (Regex("""^(hi|hello|hey|good morning|good afternoon|good evening)\b""").containsMatchIn(lower)) {
-            return "Hi! Try \"Lights on\", \"Battery level\", \"Set timer for 5 minutes\", or \"Call Mom\"."
+            return MatchOutcome("Hi! Try \"Lights on\", \"Battery level\", \"Set timer for 5 minutes\", or \"Call Mom\".", true)
         }
-        if (lower.contains("how are you")) return "Running 100% offline and ready to help."
-        if (lower.contains("thank")) return "You're welcome!"
+        if (lower.contains("how are you")) return MatchOutcome("Running 100% offline and ready to help.", true)
+        if (lower.contains("thank")) return MatchOutcome("You're welcome!", true)
         if (lower.contains("who are you") || lower.contains("what can you do") || lower == "help") {
-            return "I am Alia. Ask for lights on or off, time, date, battery, timers, alarms, volume, math, calls, or apps."
+            return MatchOutcome("I am your offline voice assistant. Ask for lights on or off, time, date, battery, timers, alarms, volume, math, calls, or apps.", true)
         }
 
-        return "Heard \"$cleaned\" — try \"Lights on\", \"Battery level\", \"Set timer for 5 minutes\", or \"Call Mom\"."
+        return MatchOutcome(
+            "Heard \"$cleaned\" — try \"Lights on\", \"Battery level\", \"Set timer for 5 minutes\", or \"Call Mom\".",
+            false
+        )
     }
 
     private fun normalizeSpokenNumbers(input: String): String {

@@ -55,7 +55,7 @@ class WakeFeedbackHelper(private val context: Context) {
 
     private fun vibrateBriefly() {
         runCatching {
-            val effect = VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE)
+            val effect = VibrationEffect.createOneShot(35L, VibrationEffect.DEFAULT_AMPLITUDE)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val mgr = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
                 mgr.defaultVibrator.vibrate(effect)
@@ -69,19 +69,14 @@ class WakeFeedbackHelper(private val context: Context) {
     private suspend fun playSoftAscendingChime() {
         runCatching {
             val sampleRate = 22050
-            val noteSamples = (sampleRate * 0.11).toInt()
-            val totalSamples = noteSamples * 2
+            val totalSamples = (sampleRate * 0.09).toInt() // Crisp 90ms chime so it never overlaps speech
             val buffer = ShortArray(totalSamples)
 
-            val freqs = doubleArrayOf(587.33, 880.0) // D5 -> A5 gentle chime
-            for (n in 0..1) {
-                val freq = freqs[n]
-                val offset = n * noteSamples
-                for (i in 0 until noteSamples) {
-                    val env = sin(PI * i / noteSamples)
-                    val wave = sin(2.0 * PI * freq * i / sampleRate)
-                    buffer[offset + i] = (wave * env * 0.28 * Short.MAX_VALUE).toInt().toShort()
-                }
+            val freq = 880.0 // Crisp A5 chime
+            for (i in 0 until totalSamples) {
+                val env = sin(PI * i / totalSamples)
+                val wave = sin(2.0 * PI * freq * i / sampleRate)
+                buffer[i] = (wave * env * 0.22 * Short.MAX_VALUE).toInt().toShort()
             }
 
             val track = AudioTrack.Builder()
@@ -104,7 +99,7 @@ class WakeFeedbackHelper(private val context: Context) {
 
             track.write(buffer, 0, buffer.size)
             track.play()
-            delay(260L)
+            delay(110L)
             track.stop()
             track.release()
         }

@@ -217,7 +217,7 @@ export default function App() {
         setSecondsLeft(0);
         setPhase((current) => (current === 'command_window' ? 'wake_listening' : current));
         setLastHeard((prev) =>
-          prev === 'Listening for command...' ? 'No command heard (10s timeout)' : prev,
+          prev === 'Listening for command...' ? 'No command heard' : prev,
         );
         setLastResponse((prev) => prev || 'Returned to low-power wake-word standby.');
       } else {
@@ -580,7 +580,7 @@ export default function App() {
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-[#A69CC4]">
               Zero internet permission · Sherpa-ONNX &ldquo;Alia&rdquo; / &ldquo;Hey Alia&rdquo;
-              wake-word loop · Chime + Siri-style glow · 10-second Vosk command window.
+              wake-word loop · Chime + Siri-style glow · Seamless offline Vosk voice execution.
             </p>
           </div>
 

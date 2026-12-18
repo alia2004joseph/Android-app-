@@ -400,7 +400,7 @@ private fun AssistantScreen(
                     serviceState.stoppedByNotificationSwipe ->
                         "Listening stopped because notification was swiped away"
                     serviceState.phase == ListeningPhase.COMMAND_WINDOW ->
-                        "Listening for command... (${serviceState.commandSecondsLeft}s)"
+                        "Listening..."
                     serviceState.isServiceRunning ->
                         "Say \"Alia\" or \"Hey Alia\" · 100% offline"
                     else -> "Standby · Tap Test Alia or Start Service"
@@ -552,12 +552,12 @@ private fun AssistantScreen(
             ) {
                 Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Test Alia (10s Command Window)", fontWeight = FontWeight.SemiBold)
+                Text("Test Alia", fontWeight = FontWeight.SemiBold)
             }
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Alia uses ~2-5% battery per day · Chime + 10s listening window",
+                text = "Alia uses ~2-5% battery per day · 100% offline",
                 fontSize = 12.sp,
                 color = AliaColors.TextSecondary,
                 textAlign = TextAlign.Center
@@ -649,7 +649,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \"Alia\" or \"Hey Alia\", wait for the chime & glow, then speak naturally within 10 seconds.",
+                text = "Say \"Alia\" or \"Hey Alia\", wait for the chime & glow, then speak naturally.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -792,7 +792,7 @@ private fun SettingsAndBatteryScreen(context: Context) {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Chime + vibration cue · Offline voice reply · 10s max command window",
+                text = "Chime + vibration cue · Offline voice reply · Acts immediately on speech",
                 fontSize = 12.sp,
                 color = AliaColors.VioletGlow
             )

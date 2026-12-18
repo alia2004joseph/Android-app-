@@ -77,7 +77,7 @@ const QUICK_PHRASES = [
 export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
   permissions,
   phase,
-  secondsLeft,
+  secondsLeft: _secondsLeft,
   notificationPresent,
   screenLocked,
   flashlightOn,
@@ -213,7 +213,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                 {isCommandWindow && (
                   <div className="space-y-2 rounded-xl border border-violet-500/40 bg-violet-500/15 p-3">
                     <p className="font-mono-tabular text-sm font-semibold text-violet-200">
-                      Wake word detected · Listening ({secondsLeft}s)
+                      Wake word detected · Listening...
                     </p>
                     <div className="flex flex-wrap justify-center gap-1.5">
                       {QUICK_PHRASES.slice(0, 4).map((phrase) => (
@@ -273,7 +273,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           : phase === 'stopped_by_swipe'
                             ? 'Listening stopped · Notification was swiped away'
                             : isCommandWindow
-                              ? `10s command window active · ${secondsLeft}.0s left`
+                              ? 'Listening...'
                               : isWakeListening
                                 ? 'Say "Alia" or "Hey Alia" · 100% offline'
                                 : 'Standby · Tap Test Alia'}
@@ -331,11 +331,6 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           className="relative z-10 flex h-32 w-32 flex-col items-center justify-center rounded-full border border-white/25 bg-gradient-to-b from-[#A78BFA] to-[#7C3AED] text-white shadow-[0_0_48px_rgba(139,92,246,0.6)] transition-transform active:scale-95"
                         >
                           <Mic className="h-11 w-11" />
-                          {isCommandWindow && (
-                            <span className="font-mono-tabular mt-1 text-xs font-semibold">
-                              {secondsLeft}s
-                            </span>
-                          )}
                         </button>
                       </div>
                     </div>
@@ -370,7 +365,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           onChange={(e) => setCustomPhrase(e.target.value)}
                           placeholder={
                             isCommandWindow
-                              ? 'Speak/type command now (10s window)...'
+                              ? 'Speak or type a command...'
                               : 'Type command or tap Test Alia...'
                           }
                           className="min-h-[44px] flex-1 rounded-xl border border-[#261D40] bg-[#130D24] px-3.5 text-xs text-[#F3F0FF] placeholder-[#7B6F9C] focus:border-violet-500 focus:outline-none"
@@ -404,11 +399,11 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                         className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         <Play className="h-4 w-4" />
-                        Test Alia (10s Command Window)
+                        Test Alia
                       </button>
 
                       <p className="text-center text-[11px] text-[#A69CC4]">
-                        Chime + subtle vibrate · 10s max window (~2–5% battery/day)
+                        Chime + subtle vibrate · ~2–5% battery/day
                       </p>
                     </div>
                   </div>
@@ -551,7 +546,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                       <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 border-t border-[#261D40] pt-2.5 text-[11px] text-[#A69CC4]">
                         <span>Chime + vibrate + offline voice reply</span>
                         <span aria-hidden="true">·</span>
-                        <span>10s max command window</span>
+                        <span>Acts immediately on speech</span>
                       </div>
                     </div>
 
@@ -1042,7 +1037,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
               <span className="h-4 w-4 shrink-0 rounded-full bg-violet-400 orb-active-pulse" />
               <div className="min-w-0 flex-1">
                 <p className="truncate text-xs font-bold text-[#F3F0FF]">
-                  Alia is listening · {secondsLeft}s
+                  Alia is listening...
                 </p>
                 <p className="truncate text-[11px] text-violet-300">
                   Chime + vibrate · Say a command...

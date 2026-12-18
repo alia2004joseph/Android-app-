@@ -15,6 +15,7 @@ import com.k2fsa.sherpa.onnx.getFeatureConfig
 import com.k2fsa.sherpa.onnx.getKeywordsFile
 import com.k2fsa.sherpa.onnx.getKwsModelConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -22,13 +23,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Low-CPU, 100% offline wake-word engine for "Hey Alia" backed by open-source
- * Sherpa-ONNX Keyword Spotting (no account, no company email, no AccessKey, no internet).
- *
- * Uses the compact 3.3M Zipformer English model bundled by GitHub Actions at:
- *   app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/
+ * Low-CPU, 100% offline wake-word + continuous mic pipeline backed by Sherpa-ONNX KWS.
+ * Keeps ONE AudioRecord open across wake detection and Vosk command capture so the first
+ * syllable of the user's command is never clipped by microphone teardown/reopen latency.
  */
 class WakeWordEngine(
     private val context: Context,
@@ -39,14 +42,40 @@ class WakeWordEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keywordSpotter: KeywordSpotter? = null
     private var listenJob: Job? = null
-    private val isRunning = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val sessionCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val isRunning = AtomicBoolean(false)
+    private val commandPending = AtomicBoolean(false)
+    private val sessionCounter = AtomicLong(0L)
 
     @Volatile
     private var activeSessionId = 0L
 
     @Volatile
     private var audioRecord: AudioRecord? = null
+
+    @Volatile
+    private var activeCommandSession: VoskCommandRecognizer.CommandSession? = null
+
+    @Volatile
+    private var commandGuardUntilMs: Long = 0L
+
+    @Volatile
+    private var commandSessionStartMs: Long = 0L
+
+    @Volatile
+    private var commandCompletion: CompletableDeferred<List<String>>? = null
+
+    fun isLoopActive(): Boolean = isRunning.get() && listenJob?.isActive == true
+
+    fun markCommandPending() {
+        commandPending.set(true)
+    }
+
+    fun clearCommandPending() {
+        activeCommandSession = null
+        commandCompletion?.let { if (!it.isCompleted) it.complete(emptyList()) }
+        commandCompletion = null
+        commandPending.set(false)
+    }
 
     fun start() {
         if (!isRunning.compareAndSet(false, true)) return
@@ -73,6 +102,7 @@ class WakeWordEngine(
                 val spotter = ensureSpotterInitialized() ?: return@launch
 
                 val sampleRate = 16000
+                val chunkSamples = (sampleRate * 0.05).toInt() // 50ms low-latency frames
                 val minBuf = AudioRecord.getMinBufferSize(
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
@@ -84,7 +114,8 @@ class WakeWordEngine(
                     return@launch
                 }
 
-                val rec = openAudioRecord(sampleRate, minBuf * 2) ?: run {
+                val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2 * 4)
+                val rec = openAudioRecord(sampleRate, bufferBytes) ?: run {
                     onStatusChanged("Wake error: Microphone busy or unavailable")
                     return@launch
                 }
@@ -94,7 +125,6 @@ class WakeWordEngine(
 
                 val activeStream = spotter.createStream()
                 stream = activeStream
-                val chunkSamples = (sampleRate * 0.1).toInt() // 100ms low-CPU chunks
                 val shortBuffer = ShortArray(chunkSamples)
                 var frameCounter = 0
 
@@ -117,16 +147,34 @@ class WakeWordEngine(
                             onAudioLevel(normalized)
                         }
 
-                        activeStream.acceptWaveform(floatSamples, sampleRate)
-
-                        while (spotter.isReady(activeStream)) {
-                            spotter.decode(activeStream)
-                            val detected = spotter.getResult(activeStream).keyword
-                            if (detected.isNotBlank()) {
+                        val cmdSession = activeCommandSession
+                        if (cmdSession != null) {
+                            val now = System.currentTimeMillis()
+                            if (now >= commandGuardUntilMs) {
+                                cmdSession.acceptAudio(shortBuffer, read)
+                            }
+                            if (cmdSession.shouldFinish(now, commandSessionStartMs)) {
+                                val candidates = runCatching { cmdSession.finishAndGetCandidates() }
+                                    .getOrDefault(emptyList())
+                                val deferred = commandCompletion
+                                activeCommandSession = null
+                                commandCompletion = null
+                                commandPending.set(false)
                                 spotter.reset(activeStream)
-                                onAudioLevel(0f)
-                                onWakeWordTriggered()
-                                return@launch
+                                deferred?.complete(candidates)
+                            }
+                        } else if (!commandPending.get()) {
+                            activeStream.acceptWaveform(floatSamples, sampleRate)
+                            while (spotter.isReady(activeStream)) {
+                                spotter.decode(activeStream)
+                                val detected = spotter.getResult(activeStream).keyword
+                                if (detected.isNotBlank()) {
+                                    spotter.reset(activeStream)
+                                    commandPending.set(true)
+                                    onAudioLevel(0f)
+                                    onWakeWordTriggered()
+                                    break
+                                }
                             }
                         }
                     }
@@ -138,6 +186,16 @@ class WakeWordEngine(
                 onStatusChanged("Wake error: ${e.message ?: "Stopped"}")
             } finally {
                 onAudioLevel(0f)
+                val dangling = activeCommandSession
+                if (dangling != null) {
+                    val fallback = runCatching { dangling.finishAndGetCandidates() }.getOrDefault(emptyList())
+                    commandCompletion?.let { if (!it.isCompleted) it.complete(fallback) }
+                } else {
+                    commandCompletion?.let { if (!it.isCompleted) it.complete(emptyList()) }
+                }
+                activeCommandSession = null
+                commandCompletion = null
+                commandPending.set(false)
                 if (activeSessionId == mySession) {
                     isRunning.set(false)
                 }
@@ -146,6 +204,84 @@ class WakeWordEngine(
                 runCatching { recorder?.release() }
                 if (audioRecord === recorder) audioRecord = null
             }
+        }
+    }
+
+    /**
+     * Captures the user's command on the ALREADY-OPEN AudioRecord when the wake loop is active,
+     * eliminating mic reopen clipping. Falls back to standalone AudioRecord if wake loop isn't active.
+     */
+    suspend fun captureCommandWithOpenMic(
+        session: VoskCommandRecognizer.CommandSession,
+        chimeGuardMs: Long = 130L
+    ): List<String> {
+        if (isLoopActive()) {
+            val deferred = CompletableDeferred<List<String>>()
+            val now = System.currentTimeMillis()
+            commandSessionStartMs = now
+            commandGuardUntilMs = now + chimeGuardMs
+            commandCompletion = deferred
+            activeCommandSession = session
+
+            val captured = withTimeoutOrNull(11_000L) {
+                deferred.await()
+            }
+            if (captured != null) return captured
+
+            val fallback = runCatching { session.finishAndGetCandidates() }.getOrDefault(emptyList())
+            activeCommandSession = null
+            commandCompletion = null
+            commandPending.set(false)
+            return fallback
+        }
+
+        return captureStandalone(session, chimeGuardMs)
+    }
+
+    private suspend fun captureStandalone(
+        session: VoskCommandRecognizer.CommandSession,
+        chimeGuardMs: Long
+    ): List<String> = withContext(Dispatchers.IO) {
+        val sampleRate = 16000
+        val chunkSamples = (sampleRate * 0.05).toInt()
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) {
+            commandPending.set(false)
+            return@withContext emptyList()
+        }
+
+        val rec = openAudioRecord(sampleRate, maxOf(minBuf * 2, chunkSamples * 2 * 4)) ?: run {
+            commandPending.set(false)
+            return@withContext emptyList()
+        }
+
+        try {
+            rec.startRecording()
+            val startMs = System.currentTimeMillis()
+            val guardUntilMs = startMs + chimeGuardMs
+            val shortBuffer = ShortArray(chunkSamples)
+            while (isActive) {
+                val read = rec.read(shortBuffer, 0, shortBuffer.size)
+                if (read > 0) {
+                    val now = System.currentTimeMillis()
+                    if (now >= guardUntilMs) {
+                        session.acceptAudio(shortBuffer, read)
+                    }
+                    if (session.shouldFinish(now, startMs)) {
+                        return@withContext runCatching { session.finishAndGetCandidates() }
+                            .getOrDefault(emptyList())
+                    }
+                }
+            }
+            runCatching { session.finishAndGetCandidates() }.getOrDefault(emptyList())
+        } finally {
+            commandPending.set(false)
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
         }
     }
 
@@ -182,6 +318,7 @@ class WakeWordEngine(
 
     fun stop() {
         isRunning.set(false)
+        clearCommandPending()
         onAudioLevel(0f)
         val jobToCancel = listenJob
         listenJob = null

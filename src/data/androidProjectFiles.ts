@@ -524,7 +524,7 @@ private fun AssistantScreen(
                     serviceState.stoppedByNotificationSwipe ->
                         "Listening stopped because notification was swiped away"
                     serviceState.phase == ListeningPhase.COMMAND_WINDOW ->
-                        "Listening for command... (\${serviceState.commandSecondsLeft}s)"
+                        "Listening..."
                     serviceState.isServiceRunning ->
                         "Say \\"Alia\\" or \\"Hey Alia\\" · 100% offline"
                     else -> "Standby · Tap Test Alia or Start Service"
@@ -676,12 +676,12 @@ private fun AssistantScreen(
             ) {
                 Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Test Alia (10s Command Window)", fontWeight = FontWeight.SemiBold)
+                Text("Test Alia", fontWeight = FontWeight.SemiBold)
             }
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Alia uses ~2-5% battery per day · Chime + 10s listening window",
+                text = "Alia uses ~2-5% battery per day · 100% offline",
                 fontSize = 12.sp,
                 color = AliaColors.TextSecondary,
                 textAlign = TextAlign.Center
@@ -773,7 +773,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \\"Alia\\" or \\"Hey Alia\\", wait for the chime & glow, then speak naturally within 10 seconds.",
+                text = "Say \\"Alia\\" or \\"Hey Alia\\", wait for the chime & glow, then speak naturally.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -916,7 +916,7 @@ private fun SettingsAndBatteryScreen(context: Context) {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Chime + vibration cue · Offline voice reply · 10s max command window",
+                text = "Chime + vibration cue · Offline voice reply · Acts immediately on speech",
                 fontSize = 12.sp,
                 color = AliaColors.VioletGlow
             )
@@ -934,7 +934,7 @@ private fun SettingsAndBatteryScreen(context: Context) {
     category: 'kotlin',
     language: 'kotlin',
     summary:
-      'START_STICKY Foreground Service with permanent notification, swipe-away stop deleteIntent, zero screen wakelock, and 2-stage Sherpa-ONNX KWS -> 5s Vosk pipeline.',
+      'START_STICKY Foreground Service with permanent notification, swipe-away stop deleteIntent, zero screen wakelock, and zero-gap Sherpa-ONNX KWS -> Vosk command pipeline.',
     content: `package com.alia.assistant.service
 
 import android.Manifest
@@ -980,7 +980,6 @@ object AliaServiceState {
         val isServiceRunning: Boolean = false,
         val stoppedByNotificationSwipe: Boolean = false,
         val phase: ListeningPhase = ListeningPhase.STOPPED,
-        val commandSecondsLeft: Int = 0,
         val lastHeardText: String = "",
         val lastResponseText: String = "",
         val wakeEngineStatus: String = "",
@@ -1009,13 +1008,13 @@ object AliaServiceState {
 }
 
 /**
- * Foreground service that keeps "Hey Alia" wake-word detection active even when the screen is off.
+ * Foreground service that keeps "Alia" / "Hey Alia" wake-word detection active even when the screen is off.
  *
  * BATTERY & PLAY PROTECT DESIGN:
  * - Uses START_STICKY so Android restarts the service if reclaimed under memory pressure.
  * - Does NOT acquire any screen wakelock—lets the phone sleep normally.
- * - Runs low-CPU Sherpa-ONNX wake-word detection continuously (~2-5% battery/day).
- * - Only runs full offline Vosk speech recognition for up to 10 seconds after wake word, then sleeps again.
+ * - Keeps ONE AudioRecord open across wake detection and command capture (zero-gap handoff).
+ * - Runs offline Vosk recognition only when woken, acting immediately once the command is spoken.
  * - Attaches a deleteIntent so swiping away the notification cleanly stops background listening.
  */
 class AliaListeningService : Service() {
@@ -1045,6 +1044,10 @@ class AliaListeningService : Service() {
             }
         )
         voskRecognizer = VoskCommandRecognizer(applicationContext)
+        // Preload offline Vosk model in background so first wake command responds immediately
+        serviceScope.launch(Dispatchers.IO) {
+            voskRecognizer.preloadModel()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -1054,8 +1057,7 @@ class AliaListeningService : Service() {
                     it.copy(
                         isServiceRunning = false,
                         stoppedByNotificationSwipe = true,
-                        phase = ListeningPhase.STOPPED,
-                        commandSecondsLeft = 0
+                        phase = ListeningPhase.STOPPED
                     )
                 }
                 stopSelf()
@@ -1131,74 +1133,60 @@ class AliaListeningService : Service() {
     }
 
     /**
-     * WAKE WORD HOOK ("Hey Alia"):
-     * Called automatically by WakeWordEngine (Sherpa-ONNX KeywordSpotter) when
-     * "Hey Alia" is detected, OR called manually when the user taps "Test Alia".
-     *
-     * Plays an instant soft chime + subtle vibration, pops up the Siri-style
-     * floating glow (when Display over other apps is enabled), opens Vosk for
-     * up to 10 seconds (closing immediately once a command is spoken), speaks
-     * an offline reply, and returns to low-power standby.
+     * WAKE WORD HOOK ("Alia" / "Hey Alia"):
+     * Plays a crisp 90ms chime + subtle vibration, pops up the Siri-style floating glow,
+     * switches the already-open AudioRecord seamlessly into Vosk command capture (no mic reopen gap),
+     * evaluates N-best hypotheses, executes the command immediately, speaks an offline reply,
+     * and returns seamlessly to low-power wake standby.
      */
     fun onWakeWordDetected() {
         if (commandWindowJob?.isActive == true) return
 
         commandWindowJob = serviceScope.launch {
-            // 1. Instant wake chime + subtle vibration + release wake-word mic handle
+            wakeWordEngine.markCommandPending()
             wakeFeedbackHelper.playWakeChimeAndVibrate()
-            wakeWordEngine.stop()
-            delay(80L)
 
-            var livePartial = ""
             AliaServiceState.updateState {
                 it.copy(
                     phase = ListeningPhase.COMMAND_WINDOW,
-                    commandSecondsLeft = COMMAND_WINDOW_SECONDS,
                     lastHeardText = "Listening...",
                     lastResponseText = ""
                 )
             }
-            updateNotificationText("Listening for your command (10s)...")
-            siriOverlay.showListening(secondsLeft = COMMAND_WINDOW_SECONDS, partialText = "Say a command...")
+            updateNotificationText("Alia is listening...")
+            siriOverlay.showListening(partialText = "Say a command...")
 
-            // 2. Countdown UI + overlay timer alongside 10-second offline Vosk recognition
-            val countdownJob = launch {
-                for (sec in COMMAND_WINDOW_SECONDS downTo 1) {
-                    AliaServiceState.updateState { it.copy(commandSecondsLeft = sec) }
-                    updateNotificationText("Listening for your command (\${sec}s)...")
-                    siriOverlay.updateListening(
-                        secondsLeft = sec,
-                        partialText = livePartial.ifBlank { "Say a command..." }
-                    )
-                    delay(1000L)
-                }
-            }
-
-            // 3. Run full offline recognition for at most 10,000ms (finishes immediately on utterance)
-            val heardTranscript = voskRecognizer.listenOnceFor10Seconds { partial ->
-                livePartial = partial
+            val session = voskRecognizer.createSession { partial ->
                 serviceScope.launch {
                     AliaServiceState.updateState { it.copy(lastHeardText = partial) }
-                    siriOverlay.updateListening(
-                        secondsLeft = AliaServiceState.state.value.commandSecondsLeft,
-                        partialText = partial
-                    )
+                    siriOverlay.updateListening(partialText = partial)
                 }
             }
-            countdownJob.cancel()
 
-            if (!heardTranscript.isNullOrBlank()) {
-                val reply = LocalIntentMatcher.executeCommand(applicationContext, heardTranscript)
+            val candidates = if (session != null) {
+                try {
+                    wakeWordEngine.captureCommandWithOpenMic(session, chimeGuardMs = 130L)
+                } finally {
+                    session.close()
+                }
+            } else {
+                wakeWordEngine.clearCommandPending()
+                emptyList()
+            }
+
+            if (candidates.isNotEmpty()) {
+                val (heard, reply) = LocalIntentMatcher.executeBestMatch(applicationContext, candidates)
                 AliaServiceState.updateState {
                     it.copy(
-                        lastHeardText = heardTranscript,
+                        lastHeardText = heard,
                         lastResponseText = reply
                     )
                 }
-                siriOverlay.showResult(heardTranscript, reply)
+                siriOverlay.showResult(heard, reply)
                 wakeFeedbackHelper.speakOffline(reply)
             } else {
-                val fallbackMsg = "Returning to low-power standby."
+                wakeWordEngine.clearCommandPending()
+                val fallbackMsg = "No command heard."
                 AliaServiceState.updateState {
                     it.copy(
                         lastHeardText = "No command heard",
@@ -1208,9 +1196,17 @@ class AliaListeningService : Service() {
                 siriOverlay.showResult("No command heard", fallbackMsg)
             }
 
-            // 4. Resume low-power wake-word loop
-            delay(150L)
-            startWakeWordLoop()
+            if (wakeWordEngine.isLoopActive()) {
+                updateNotificationText("Alia is listening... Tap to open")
+                AliaServiceState.updateState {
+                    it.copy(
+                        isServiceRunning = true,
+                        phase = ListeningPhase.WAKE_LISTENING
+                    )
+                }
+            } else if (!AliaServiceState.state.value.stoppedByNotificationSwipe) {
+                startWakeWordLoop()
+            }
         }
     }
 
@@ -1265,7 +1261,7 @@ class AliaListeningService : Service() {
         wakeWordEngine.release()
         serviceScope.cancel()
         AliaServiceState.updateState {
-            it.copy(isServiceRunning = false, phase = ListeningPhase.STOPPED, commandSecondsLeft = 0)
+            it.copy(isServiceRunning = false, phase = ListeningPhase.STOPPED)
         }
         super.onDestroy()
     }
@@ -1275,7 +1271,6 @@ class AliaListeningService : Service() {
     companion object {
         private const val CHANNEL_ID = "alia_listening_channel"
         private const val NOTIFICATION_ID = 1001
-        private const val COMMAND_WINDOW_SECONDS = 10
         private const val ACTION_STOP_BY_SWIPE = "com.alia.assistant.STOP_BY_SWIPE"
         private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
 
@@ -1304,7 +1299,7 @@ class AliaListeningService : Service() {
     category: 'kotlin',
     language: 'kotlin',
     summary:
-      '100% open-source offline Sherpa-ONNX KeywordSpotter for "Hey Alia" (zero accounts, zero license keys, zero internet) with clean AudioRecord release.',
+      '100% open-source offline Sherpa-ONNX KeywordSpotter holding a single open AudioRecord seamlessly shared with Vosk command capture (zero mic reopen gap).',
     content: `package com.alia.assistant.voice
 
 import android.Manifest
@@ -1322,6 +1317,7 @@ import com.k2fsa.sherpa.onnx.getFeatureConfig
 import com.k2fsa.sherpa.onnx.getKeywordsFile
 import com.k2fsa.sherpa.onnx.getKwsModelConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1329,13 +1325,15 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 
 /**
- * Low-CPU, 100% offline wake-word engine for "Hey Alia" backed by open-source
- * Sherpa-ONNX Keyword Spotting (no account, no company email, no AccessKey, no internet).
- *
- * Uses the compact 3.3M Zipformer English model bundled by GitHub Actions at:
- *   app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/
+ * Low-CPU, 100% offline wake-word + continuous mic pipeline backed by Sherpa-ONNX KWS.
+ * Keeps ONE AudioRecord open across wake detection and Vosk command capture so the first
+ * syllable of the user's command is never clipped by microphone teardown/reopen latency.
  */
 class WakeWordEngine(
     private val context: Context,
@@ -1346,14 +1344,40 @@ class WakeWordEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keywordSpotter: KeywordSpotter? = null
     private var listenJob: Job? = null
-    private val isRunning = java.util.concurrent.atomic.AtomicBoolean(false)
-    private val sessionCounter = java.util.concurrent.atomic.AtomicLong(0L)
+    private val isRunning = AtomicBoolean(false)
+    private val commandPending = AtomicBoolean(false)
+    private val sessionCounter = AtomicLong(0L)
 
     @Volatile
     private var activeSessionId = 0L
 
     @Volatile
     private var audioRecord: AudioRecord? = null
+
+    @Volatile
+    private var activeCommandSession: VoskCommandRecognizer.CommandSession? = null
+
+    @Volatile
+    private var commandGuardUntilMs: Long = 0L
+
+    @Volatile
+    private var commandSessionStartMs: Long = 0L
+
+    @Volatile
+    private var commandCompletion: CompletableDeferred<List<String>>? = null
+
+    fun isLoopActive(): Boolean = isRunning.get() && listenJob?.isActive == true
+
+    fun markCommandPending() {
+        commandPending.set(true)
+    }
+
+    fun clearCommandPending() {
+        activeCommandSession = null
+        commandCompletion?.let { if (!it.isCompleted) it.complete(emptyList()) }
+        commandCompletion = null
+        commandPending.set(false)
+    }
 
     fun start() {
         if (!isRunning.compareAndSet(false, true)) return
@@ -1380,6 +1404,7 @@ class WakeWordEngine(
                 val spotter = ensureSpotterInitialized() ?: return@launch
 
                 val sampleRate = 16000
+                val chunkSamples = (sampleRate * 0.05).toInt() // 50ms low-latency frames
                 val minBuf = AudioRecord.getMinBufferSize(
                     sampleRate,
                     AudioFormat.CHANNEL_IN_MONO,
@@ -1391,7 +1416,8 @@ class WakeWordEngine(
                     return@launch
                 }
 
-                val rec = openAudioRecord(sampleRate, minBuf * 2) ?: run {
+                val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2 * 4)
+                val rec = openAudioRecord(sampleRate, bufferBytes) ?: run {
                     onStatusChanged("Wake error: Microphone busy or unavailable")
                     return@launch
                 }
@@ -1401,7 +1427,6 @@ class WakeWordEngine(
 
                 val activeStream = spotter.createStream()
                 stream = activeStream
-                val chunkSamples = (sampleRate * 0.1).toInt() // 100ms low-CPU chunks
                 val shortBuffer = ShortArray(chunkSamples)
                 var frameCounter = 0
 
@@ -1424,16 +1449,34 @@ class WakeWordEngine(
                             onAudioLevel(normalized)
                         }
 
-                        activeStream.acceptWaveform(floatSamples, sampleRate)
-
-                        while (spotter.isReady(activeStream)) {
-                            spotter.decode(activeStream)
-                            val detected = spotter.getResult(activeStream).keyword
-                            if (detected.isNotBlank()) {
+                        val cmdSession = activeCommandSession
+                        if (cmdSession != null) {
+                            val now = System.currentTimeMillis()
+                            if (now >= commandGuardUntilMs) {
+                                cmdSession.acceptAudio(shortBuffer, read)
+                            }
+                            if (cmdSession.shouldFinish(now, commandSessionStartMs)) {
+                                val candidates = runCatching { cmdSession.finishAndGetCandidates() }
+                                    .getOrDefault(emptyList())
+                                val deferred = commandCompletion
+                                activeCommandSession = null
+                                commandCompletion = null
+                                commandPending.set(false)
                                 spotter.reset(activeStream)
-                                onAudioLevel(0f)
-                                onWakeWordTriggered()
-                                return@launch
+                                deferred?.complete(candidates)
+                            }
+                        } else if (!commandPending.get()) {
+                            activeStream.acceptWaveform(floatSamples, sampleRate)
+                            while (spotter.isReady(activeStream)) {
+                                spotter.decode(activeStream)
+                                val detected = spotter.getResult(activeStream).keyword
+                                if (detected.isNotBlank()) {
+                                    spotter.reset(activeStream)
+                                    commandPending.set(true)
+                                    onAudioLevel(0f)
+                                    onWakeWordTriggered()
+                                    break
+                                }
                             }
                         }
                     }
@@ -1445,6 +1488,16 @@ class WakeWordEngine(
                 onStatusChanged("Wake error: \${e.message ?: "Stopped"}")
             } finally {
                 onAudioLevel(0f)
+                val dangling = activeCommandSession
+                if (dangling != null) {
+                    val fallback = runCatching { dangling.finishAndGetCandidates() }.getOrDefault(emptyList())
+                    commandCompletion?.let { if (!it.isCompleted) it.complete(fallback) }
+                } else {
+                    commandCompletion?.let { if (!it.isCompleted) it.complete(emptyList()) }
+                }
+                activeCommandSession = null
+                commandCompletion = null
+                commandPending.set(false)
                 if (activeSessionId == mySession) {
                     isRunning.set(false)
                 }
@@ -1453,6 +1506,84 @@ class WakeWordEngine(
                 runCatching { recorder?.release() }
                 if (audioRecord === recorder) audioRecord = null
             }
+        }
+    }
+
+    /**
+     * Captures the user's command on the ALREADY-OPEN AudioRecord when the wake loop is active,
+     * eliminating mic reopen clipping. Falls back to standalone AudioRecord if wake loop isn't active.
+     */
+    suspend fun captureCommandWithOpenMic(
+        session: VoskCommandRecognizer.CommandSession,
+        chimeGuardMs: Long = 130L
+    ): List<String> {
+        if (isLoopActive()) {
+            val deferred = CompletableDeferred<List<String>>()
+            val now = System.currentTimeMillis()
+            commandSessionStartMs = now
+            commandGuardUntilMs = now + chimeGuardMs
+            commandCompletion = deferred
+            activeCommandSession = session
+
+            val captured = withTimeoutOrNull(11_000L) {
+                deferred.await()
+            }
+            if (captured != null) return captured
+
+            val fallback = runCatching { session.finishAndGetCandidates() }.getOrDefault(emptyList())
+            activeCommandSession = null
+            commandCompletion = null
+            commandPending.set(false)
+            return fallback
+        }
+
+        return captureStandalone(session, chimeGuardMs)
+    }
+
+    private suspend fun captureStandalone(
+        session: VoskCommandRecognizer.CommandSession,
+        chimeGuardMs: Long
+    ): List<String> = withContext(Dispatchers.IO) {
+        val sampleRate = 16000
+        val chunkSamples = (sampleRate * 0.05).toInt()
+        val minBuf = AudioRecord.getMinBufferSize(
+            sampleRate,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT
+        )
+        if (minBuf <= 0) {
+            commandPending.set(false)
+            return@withContext emptyList()
+        }
+
+        val rec = openAudioRecord(sampleRate, maxOf(minBuf * 2, chunkSamples * 2 * 4)) ?: run {
+            commandPending.set(false)
+            return@withContext emptyList()
+        }
+
+        try {
+            rec.startRecording()
+            val startMs = System.currentTimeMillis()
+            val guardUntilMs = startMs + chimeGuardMs
+            val shortBuffer = ShortArray(chunkSamples)
+            while (isActive) {
+                val read = rec.read(shortBuffer, 0, shortBuffer.size)
+                if (read > 0) {
+                    val now = System.currentTimeMillis()
+                    if (now >= guardUntilMs) {
+                        session.acceptAudio(shortBuffer, read)
+                    }
+                    if (session.shouldFinish(now, startMs)) {
+                        return@withContext runCatching { session.finishAndGetCandidates() }
+                            .getOrDefault(emptyList())
+                    }
+                }
+            }
+            runCatching { session.finishAndGetCandidates() }.getOrDefault(emptyList())
+        } finally {
+            commandPending.set(false)
+            runCatching { rec.stop() }
+            runCatching { rec.release() }
         }
     }
 
@@ -1489,6 +1620,7 @@ class WakeWordEngine(
 
     fun stop() {
         isRunning.set(false)
+        clearCommandPending()
         onAudioLevel(0f)
         val jobToCancel = listenJob
         listenJob = null
@@ -1542,91 +1674,140 @@ class WakeWordEngine(
     category: 'kotlin',
     language: 'kotlin',
     summary:
-      '10-second offline speech recognizer using Vosk offline acoustic model with live partial transcript callbacks and immediate completion on spoken command.',
+      '100% offline Vosk recognizer with preloaded model, N-best alternatives, pause-grace multi-word segment accumulation, and zero SpeechService mic reopen lag.',
     content: `package com.alia.assistant.voice
 
 import android.content.Context
 import android.util.Log
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONObject
 import org.vosk.Model
 import org.vosk.Recognizer
-import org.vosk.android.RecognitionListener
-import org.vosk.android.SpeechService
 import org.vosk.android.StorageService
-import java.io.IOException
 
 /**
- * 100% OFFLINE 10-second max command window recognizer using Vosk.
- * Completes immediately as soon as the user finishes speaking a command,
- * or sleeps automatically after 10 seconds to save battery.
+ * 100% OFFLINE command recognizer backed by Vosk.
+ * Feeds directly off the shared AudioRecord stream (no SpeechService mic reopen delay),
+ * asks Vosk for top-5 alternative hypotheses per phrase, and allows a natural 650ms pause
+ * grace so multi-word commands ("lights on", "battery level", "set timer for 5 minutes")
+ * aren't cut off after a single word.
  */
 class VoskCommandRecognizer(private val context: Context) {
 
     private var voskModel: Model? = null
-    private var speechService: SpeechService? = null
+    private val modelMutex = Mutex()
 
-    suspend fun listenOnceFor10Seconds(
-        onPartialText: (String) -> Unit = {}
-    ): String? = withContext(Dispatchers.IO) {
-        val model = ensureModelLoaded() ?: run {
-            Log.i(TAG, "No offline Vosk model bundled at assets/model-en-us; returning null.")
-            return@withContext null
-        }
-
-        val resultDeferred = CompletableDeferred<String?>()
-
-        try {
-            val recognizer = Recognizer(model, 16000.0f)
-            speechService = SpeechService(recognizer, 16000.0f)
-
-            speechService?.startListening(object : RecognitionListener {
-                override fun onPartialResult(hypothesis: String?) {
-                    val partial = parseVoskField(hypothesis, "partial")
-                    if (!partial.isNullOrBlank()) {
-                        onPartialText(partial)
-                    }
-                }
-
-                override fun onResult(hypothesis: String?) {
-                    val text = parseVoskField(hypothesis, "text")
-                    if (!text.isNullOrBlank() && !resultDeferred.isCompleted) {
-                        resultDeferred.complete(text)
-                    }
-                }
-
-                override fun onFinalResult(hypothesis: String?) {
-                    val text = parseVoskField(hypothesis, "text")
-                    if (!resultDeferred.isCompleted) {
-                        resultDeferred.complete(text)
-                    }
-                }
-
-                override fun onError(exception: Exception?) {
-                    if (!resultDeferred.isCompleted) resultDeferred.complete(null)
-                }
-
-                override fun onTimeout() {
-                    if (!resultDeferred.isCompleted) resultDeferred.complete(null)
-                }
-            })
-
-            // Strict 10-second max energy budget: closes early on command, sleeps after 10,000ms
-            withTimeoutOrNull(10_000L) {
-                resultDeferred.await()
-            }
-        } catch (e: IOException) {
-            Log.w(TAG, "Vosk audio init failed: \${e.message}")
-            null
-        } finally {
-            stopAndReleaseStream()
+    suspend fun preloadModel() {
+        withContext(Dispatchers.IO) {
+            ensureModelLoaded()
         }
     }
 
-    private suspend fun ensureModelLoaded(): Model? {
+    suspend fun createSession(onPartialText: (String) -> Unit = {}): CommandSession? =
+        withContext(Dispatchers.IO) {
+            val model = ensureModelLoaded() ?: run {
+                Log.i(TAG, "No offline Vosk model bundled at assets/model-en-us; returning null.")
+                return@withContext null
+            }
+            runCatching {
+                val recognizer = Recognizer(model, 16000.0f).apply {
+                    setMaxAlternatives(5)
+                }
+                CommandSession(recognizer, onPartialText)
+            }.getOrElse { error ->
+                Log.w(TAG, "Failed to init Vosk Recognizer: \${error.message}")
+                null
+            }
+        }
+
+    inner class CommandSession(
+        private val recognizer: Recognizer,
+        private val onPartialText: (String) -> Unit
+    ) {
+        private val segmentAltSets = mutableListOf<List<String>>()
+        private var lastPartial: String = ""
+        private var lastSpeechActivityMs: Long = 0L
+
+        @Volatile
+        private var closed = false
+
+        fun acceptAudio(samples: ShortArray, len: Int) {
+            if (closed || len <= 0) return
+            val isSegmentEnd = recognizer.acceptWaveForm(samples, len)
+            val now = System.currentTimeMillis()
+            if (isSegmentEnd) {
+                val alts = parseAlternatives(recognizer.result)
+                if (alts.isNotEmpty()) {
+                    segmentAltSets.add(alts)
+                    lastSpeechActivityMs = now
+                    val combined = segmentAltSets.joinToString(" ") { it.first() }
+                    onPartialText(combined)
+                }
+                lastPartial = ""
+            } else {
+                val partial = parsePartial(recognizer.partialResult)
+                if (partial.isNotBlank()) {
+                    lastSpeechActivityMs = now
+                    val prefix = segmentAltSets.joinToString(" ") { it.first() }
+                    val combined = if (prefix.isNotBlank()) "\$prefix \$partial" else partial
+                    if (combined != lastPartial) {
+                        lastPartial = combined
+                        onPartialText(combined)
+                    }
+                }
+            }
+        }
+
+        fun shouldFinish(nowMs: Long, sessionStartMs: Long): Boolean {
+            if (nowMs - sessionStartMs >= MAX_SILENT_SAFETY_MS) return true
+            val hasSpeech = segmentAltSets.isNotEmpty() || lastPartial.isNotBlank()
+            return hasSpeech && lastSpeechActivityMs > 0L && (nowMs - lastSpeechActivityMs) >= SILENCE_GRACE_MS
+        }
+
+        fun finishAndGetCandidates(): List<String> {
+            if (closed) return emptyList()
+            val finalAlts = runCatching { parseAlternatives(recognizer.finalResult) }
+                .getOrDefault(emptyList())
+            if (finalAlts.isNotEmpty()) {
+                segmentAltSets.add(finalAlts)
+            }
+
+            val candidates = linkedSetOf<String>()
+            if (segmentAltSets.isNotEmpty()) {
+                candidates.add(segmentAltSets.joinToString(" ") { it.first() }.trim())
+                if (segmentAltSets.size == 1) {
+                    candidates.addAll(segmentAltSets[0])
+                } else {
+                    val prefixTop = segmentAltSets.dropLast(1).joinToString(" ") { it.first() }
+                    for (lastAlt in segmentAltSets.last()) {
+                        candidates.add("\$prefixTop \$lastAlt".trim())
+                    }
+                    val suffixTop = segmentAltSets.drop(1).joinToString(" ") { it.first() }
+                    for (firstAlt in segmentAltSets.first()) {
+                        candidates.add("\$firstAlt \$suffixTop".trim())
+                    }
+                }
+            }
+            if (lastPartial.isNotBlank()) {
+                candidates.add(lastPartial.trim())
+            }
+            close()
+            return candidates.filter { it.isNotBlank() }.take(12)
+        }
+
+        fun close() {
+            if (!closed) {
+                closed = true
+                runCatching { recognizer.close() }
+            }
+        }
+    }
+
+    private suspend fun ensureModelLoaded(): Model? = modelMutex.withLock {
         if (voskModel != null) return voskModel
         val deferred = CompletableDeferred<Model?>()
         StorageService.unpack(
@@ -1642,32 +1823,43 @@ class VoskCommandRecognizer(private val context: Context) {
                 deferred.complete(null)
             }
         )
-        return deferred.await()
+        deferred.await()
     }
 
-    private fun parseVoskField(json: String?, field: String): String? {
-        if (json.isNullOrBlank()) return null
+    private fun parseAlternatives(json: String?): List<String> {
+        if (json.isNullOrBlank()) return emptyList()
         return runCatching {
-            JSONObject(json).optString(field).trim().takeIf { it.isNotEmpty() }
-        }.getOrNull()
+            val obj = JSONObject(json)
+            val out = linkedSetOf<String>()
+            val arr = obj.optJSONArray("alternatives")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val text = arr.optJSONObject(i)?.optString("text")?.trim().orEmpty()
+                    if (text.isNotEmpty()) out.add(text)
+                }
+            }
+            val single = obj.optString("text").trim()
+            if (single.isNotEmpty()) out.add(single)
+            out.toList()
+        }.getOrDefault(emptyList())
     }
 
-    private fun stopAndReleaseStream() {
-        runCatching {
-            speechService?.stop()
-            speechService?.shutdown()
-        }
-        speechService = null
+    private fun parsePartial(json: String?): String {
+        if (json.isNullOrBlank()) return ""
+        return runCatching {
+            JSONObject(json).optString("partial").trim()
+        }.getOrDefault("")
     }
 
     fun release() {
-        stopAndReleaseStream()
         runCatching { voskModel?.close() }
         voskModel = null
     }
 
     companion object {
         private const val TAG = "VoskCommandRecognizer"
+        private const val SILENCE_GRACE_MS = 650L
+        private const val MAX_SILENT_SAFETY_MS = 10_000L
     }
 }
 `,
@@ -1736,7 +1928,7 @@ class WakeFeedbackHelper(private val context: Context) {
 
     private fun vibrateBriefly() {
         runCatching {
-            val effect = VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE)
+            val effect = VibrationEffect.createOneShot(35L, VibrationEffect.DEFAULT_AMPLITUDE)
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 val mgr = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
                 mgr.defaultVibrator.vibrate(effect)
@@ -1750,19 +1942,14 @@ class WakeFeedbackHelper(private val context: Context) {
     private suspend fun playSoftAscendingChime() {
         runCatching {
             val sampleRate = 22050
-            val noteSamples = (sampleRate * 0.11).toInt()
-            val totalSamples = noteSamples * 2
+            val totalSamples = (sampleRate * 0.09).toInt() // Crisp 90ms chime so it never overlaps speech
             val buffer = ShortArray(totalSamples)
 
-            val freqs = doubleArrayOf(587.33, 880.0) // D5 -> A5 gentle chime
-            for (n in 0..1) {
-                val freq = freqs[n]
-                val offset = n * noteSamples
-                for (i in 0 until noteSamples) {
-                    val env = sin(PI * i / noteSamples)
-                    val wave = sin(2.0 * PI * freq * i / sampleRate)
-                    buffer[offset + i] = (wave * env * 0.28 * Short.MAX_VALUE).toInt().toShort()
-                }
+            val freq = 880.0 // Crisp A5 chime
+            for (i in 0 until totalSamples) {
+                val env = sin(PI * i / totalSamples)
+                val wave = sin(2.0 * PI * freq * i / sampleRate)
+                buffer[i] = (wave * env * 0.22 * Short.MAX_VALUE).toInt().toShort()
             }
 
             val track = AudioTrack.Builder()
@@ -1785,7 +1972,7 @@ class WakeFeedbackHelper(private val context: Context) {
 
             track.write(buffer, 0, buffer.size)
             track.play()
-            delay(260L)
+            delay(110L)
             track.stop()
             track.release()
         }
@@ -1847,20 +2034,20 @@ class SiriListeningOverlay(private val context: Context) {
     private var pulseAnimator: ObjectAnimator? = null
     private val autoDismissRunnable = Runnable { dismissInternal() }
 
-    fun showListening(secondsLeft: Int, partialText: String) {
+    fun showListening(partialText: String = "Say a command...") {
         mainHandler.post {
             mainHandler.removeCallbacks(autoDismissRunnable)
             if (!Settings.canDrawOverlays(context)) return@post
             ensureViewAdded()
-            titleView?.text = "Alia is listening · \${secondsLeft}s"
+            titleView?.text = "Alia is listening..."
             subtitleView?.text = partialText
         }
     }
 
-    fun updateListening(secondsLeft: Int, partialText: String) {
+    fun updateListening(partialText: String) {
         mainHandler.post {
             if (rootView == null) return@post
-            titleView?.text = "Alia is listening · \${secondsLeft}s"
+            titleView?.text = "Alia is listening..."
             subtitleView?.text = partialText
         }
     }
@@ -2069,7 +2256,29 @@ object LocalIntentMatcher {
         "ninety" to 90
     )
 
+    private data class MatchOutcome(val reply: String, val matchedAction: Boolean)
+
+    fun executeBestMatch(context: Context, candidates: List<String>): Pair<String, String> {
+        val distinct = candidates.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+        if (distinct.isEmpty()) return "" to "Yes, I am listening."
+
+        var fallbackOutcome: MatchOutcome? = null
+        for (candidate in distinct) {
+            val outcome = matchInternal(context, candidate)
+            if (outcome.matchedAction) {
+                return candidate to outcome.reply
+            }
+            if (fallbackOutcome == null) fallbackOutcome = outcome
+        }
+        val first = distinct.first()
+        return first to (fallbackOutcome?.reply ?: matchInternal(context, first).reply)
+    }
+
     fun executeCommand(context: Context, rawTranscript: String): String {
+        return matchInternal(context, rawTranscript).reply
+    }
+
+    private fun matchInternal(context: Context, rawTranscript: String): MatchOutcome {
         val cleaned = rawTranscript
             .trim()
             .replace(Regex("^(hey\\\\s+alia|hi\\\\s+alia|ok\\\\s+alia|alia)[,\\\\s]*", RegexOption.IGNORE_CASE), "")
@@ -2077,56 +2286,75 @@ object LocalIntentMatcher {
         val lower = cleaned.lowercase(Locale.getDefault())
 
         if (lower.isBlank()) {
-            return "Yes, I am listening."
+            return MatchOutcome("Yes, I am listening.", false)
         }
 
-        // 1. Lights / Flashlight / Torch (supports "lights on", "lights off", "turn on the light", "dark here")
-        val mentionsLight = Regex("""\\b(light|lights|flashlight|torch|lamp)\\b""").containsMatchIn(lower)
+        // 1. Lights / Flashlight / Torch (includes Vosk phonetic safeguards like "lights of" / "light zone")
+        val mentionsLight = Regex("""\\b(light|lights|flashlight|flashlights|torch|lamp)\\b""").containsMatchIn(lower) ||
+            lower.contains("flash light")
         val wantsOn = Regex("""\\b(turn on|switch on|put on|on|enable|open|need|shine)\\b""").containsMatchIn(lower)
         val wantsOff = Regex("""\\b(turn off|switch off|put off|shut off|off|disable|kill|close|stop)\\b""").containsMatchIn(lower)
 
-        if ((mentionsLight && wantsOff) || lower.contains("lights off") || lower.contains("light off") || lower.contains("torch off")) {
-            return toggleFlashlight(context, false)
+        if (
+            (mentionsLight && wantsOff) ||
+            lower.contains("lights off") ||
+            lower.contains("light off") ||
+            lower.contains("lights of") ||
+            lower.contains("light of") ||
+            lower.contains("torch off") ||
+            lower.contains("turn it off")
+        ) {
+            return MatchOutcome(toggleFlashlight(context, false), true)
         }
-        if ((mentionsLight && wantsOn) || lower.contains("lights on") || lower.contains("light on") || lower.contains("torch on") || lower.contains("dark here") || lower.contains("dark in here") || lower.contains("can't see")) {
-            return toggleFlashlight(context, true)
+        if (
+            (mentionsLight && wantsOn) ||
+            lower.contains("lights on") ||
+            lower.contains("light on") ||
+            lower.contains("light zone") ||
+            lower.contains("torch on") ||
+            lower.contains("turn it on") ||
+            lower.contains("dark here") ||
+            lower.contains("dark in here") ||
+            lower.contains("can't see")
+        ) {
+            return MatchOutcome(toggleFlashlight(context, true), true)
         }
         if (lower == "flashlight" || lower == "torch" || lower == "light" || lower == "lights") {
-            return toggleFlashlight(context, !torchEnabledState)
+            return MatchOutcome(toggleFlashlight(context, !torchEnabledState), true)
         }
 
         // 2. Time & Date
         if (lower.contains("what time") || lower == "time" || lower.contains("current time") || lower.contains("tell me the time") || lower.contains("what's the time")) {
             val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
-            return "It is \$formatted"
+            return MatchOutcome("It is \$formatted", true)
         }
         if (lower.contains("what day") || lower.contains("today's date") || lower.contains("what is the date") || lower.contains("what date") || lower == "date" || lower == "today") {
             val formatted = SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(Date())
-            return "Today is \$formatted"
+            return MatchOutcome("Today is \$formatted", true)
         }
 
         // 3. Battery status (offline)
         if (lower.contains("battery") || lower.contains("charge left") || lower.contains("power left") || lower.contains("charging")) {
-            return readBatteryStatus(context)
+            return MatchOutcome(readBatteryStatus(context), true)
         }
 
         // 4. Volume & Mute controls
         if (lower.contains("unmute") || lower.contains("sound on")) {
-            return adjustMediaVolume(context, AudioManager.ADJUST_UNMUTE, "Media volume unmuted")
+            return MatchOutcome(adjustMediaVolume(context, AudioManager.ADJUST_UNMUTE, "Media volume unmuted"), true)
         }
         if (lower.contains("mute") || lower.contains("silent") || lower.contains("quiet mode")) {
-            return adjustMediaVolume(context, AudioManager.ADJUST_MUTE, "Media volume muted")
+            return MatchOutcome(adjustMediaVolume(context, AudioManager.ADJUST_MUTE, "Media volume muted"), true)
         }
         if (lower.contains("volume up") || lower.contains("louder") || lower.contains("increase volume") || lower.contains("turn up") || lower.contains("raise volume")) {
-            return adjustMediaVolume(context, AudioManager.ADJUST_RAISE, "Volume turned up")
+            return MatchOutcome(adjustMediaVolume(context, AudioManager.ADJUST_RAISE, "Volume turned up"), true)
         }
         if (lower.contains("volume down") || lower.contains("quieter") || lower.contains("softer") || lower.contains("decrease volume") || lower.contains("lower volume") || lower.contains("turn down")) {
-            return adjustMediaVolume(context, AudioManager.ADJUST_LOWER, "Volume turned down")
+            return MatchOutcome(adjustMediaVolume(context, AudioManager.ADJUST_LOWER, "Volume turned down"), true)
         }
 
         // 5. Timers
         if (lower.contains("timer") || lower.contains("countdown") || lower.contains("remind me in")) {
-            return handleSetTimer(context, lower)
+            return MatchOutcome(handleSetTimer(context, lower), true)
         }
 
         // 6. Phone calls
@@ -2134,60 +2362,63 @@ object LocalIntentMatcher {
             val contactQuery = cleaned
                 .replace(Regex("^(please\\\\s+)?(call|dial|phone|ring)\\\\s+(my\\\\s+|the\\\\s+)?", RegexOption.IGNORE_CASE), "")
                 .trim()
-            return handleCallContact(context, rawTranscript, contactQuery)
+            return MatchOutcome(handleCallContact(context, rawTranscript, contactQuery), true)
         }
 
         // 7. Alarms
         if (lower.contains("alarm") || lower.contains("wake me")) {
-            return handleSetAlarm(context, rawTranscript, lower)
+            return MatchOutcome(handleSetAlarm(context, rawTranscript, lower), true)
         }
 
         // 8. Apps & Quick System Shortcuts
-        if (lower.contains("whatsapp")) return launchPackage(context, "com.whatsapp", "WhatsApp")
-        if (lower.contains("youtube")) return launchPackage(context, "com.google.android.youtube", "YouTube")
-        if (lower.contains("camera") || lower.contains("take a photo") || lower.contains("selfie")) return openCamera(context)
+        if (lower.contains("whatsapp")) return MatchOutcome(launchPackage(context, "com.whatsapp", "WhatsApp"), true)
+        if (lower.contains("youtube")) return MatchOutcome(launchPackage(context, "com.google.android.youtube", "YouTube"), true)
+        if (lower.contains("camera") || lower.contains("take a photo") || lower.contains("selfie")) return MatchOutcome(openCamera(context), true)
         if (lower.contains("message") || lower.contains("sms") || lower.contains("texts")) {
-            return launchCategory(context, Intent.CATEGORY_APP_MESSAGING, "Messages")
+            return MatchOutcome(launchCategory(context, Intent.CATEGORY_APP_MESSAGING, "Messages"), true)
         }
         if (lower.contains("calculator")) {
-            return launchCategory(context, Intent.CATEGORY_APP_CALCULATOR, "Calculator")
+            return MatchOutcome(launchCategory(context, Intent.CATEGORY_APP_CALCULATOR, "Calculator"), true)
         }
         if (lower.contains("gallery") || lower.contains("photos")) {
-            return launchCategory(context, Intent.CATEGORY_APP_GALLERY, "Gallery")
+            return MatchOutcome(launchCategory(context, Intent.CATEGORY_APP_GALLERY, "Gallery"), true)
         }
         if (lower.contains("music")) {
-            return launchCategory(context, Intent.CATEGORY_APP_MUSIC, "Music")
+            return MatchOutcome(launchCategory(context, Intent.CATEGORY_APP_MUSIC, "Music"), true)
         }
         if (lower.contains("wifi") || lower.contains("wi-fi")) {
-            return launchAction(context, Settings.ACTION_WIFI_SETTINGS, "Wi-Fi Settings")
+            return MatchOutcome(launchAction(context, Settings.ACTION_WIFI_SETTINGS, "Wi-Fi Settings"), true)
         }
         if (lower.contains("bluetooth")) {
-            return launchAction(context, Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth Settings")
+            return MatchOutcome(launchAction(context, Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth Settings"), true)
         }
         if (lower.contains("settings")) {
-            return launchAction(context, Settings.ACTION_SETTINGS, "Settings")
+            return MatchOutcome(launchAction(context, Settings.ACTION_SETTINGS, "Settings"), true)
         }
         if (lower.contains("clock")) {
-            return launchAction(context, AlarmClock.ACTION_SHOW_ALARMS, "Clock")
+            return MatchOutcome(launchAction(context, AlarmClock.ACTION_SHOW_ALARMS, "Clock"), true)
         }
         if (lower == "phone" || lower.contains("open phone") || lower.contains("dialer")) {
-            return launchAction(context, Intent.ACTION_DIAL, "Phone")
+            return MatchOutcome(launchAction(context, Intent.ACTION_DIAL, "Phone"), true)
         }
 
         // 9. Quick offline math
-        trySolveOfflineMath(lower)?.let { return it }
+        trySolveOfflineMath(lower)?.let { return MatchOutcome(it, true) }
 
         // 10. Friendly everyday conversational replies
         if (Regex("""^(hi|hello|hey|good morning|good afternoon|good evening)\\b""").containsMatchIn(lower)) {
-            return "Hi! Try \\"Lights on\\", \\"Battery level\\", \\"Set timer for 5 minutes\\", or \\"Call Mom\\"."
+            return MatchOutcome("Hi! Try \\"Lights on\\", \\"Battery level\\", \\"Set timer for 5 minutes\\", or \\"Call Mom\\".", true)
         }
-        if (lower.contains("how are you")) return "Running 100% offline and ready to help."
-        if (lower.contains("thank")) return "You're welcome!"
+        if (lower.contains("how are you")) return MatchOutcome("Running 100% offline and ready to help.", true)
+        if (lower.contains("thank")) return MatchOutcome("You're welcome!", true)
         if (lower.contains("who are you") || lower.contains("what can you do") || lower == "help") {
-            return "I am Alia. Ask for lights on or off, time, date, battery, timers, alarms, volume, math, calls, or apps."
+            return MatchOutcome("I am your offline voice assistant. Ask for lights on or off, time, date, battery, timers, alarms, volume, math, calls, or apps.", true)
         }
 
-        return "Heard \\"\$cleaned\\" — try \\"Lights on\\", \\"Battery level\\", \\"Set timer for 5 minutes\\", or \\"Call Mom\\"."
+        return MatchOutcome(
+            "Heard \\"\$cleaned\\" — try \\"Lights on\\", \\"Battery level\\", \\"Set timer for 5 minutes\\", or \\"Call Mom\\".",
+            false
+        )
     }
 
     private fun normalizeSpokenNumbers(input: String): String {

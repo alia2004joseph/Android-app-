@@ -261,15 +261,17 @@ export function matchLocalIntent(
     return { kind: 'greeting', reply: 'Yes, I am listening.' };
   }
 
-  // 1. Lights / Flashlight / Torch (supports natural phrases like "lights on", "lights off", "dark here")
-  const mentionsLight = /\b(light|lights|flashlight|torch|lamp)\b/.test(lower);
-  const wantsOn = /\b(turn on|switch on|put on|on|enable|open|need|shine)\b/.test(lower);
-  const wantsOff = /\b(turn off|switch off|put off|shut off|off|disable|kill|close|stop)\b/.test(lower);
+  // 1. Lights / Flashlight / Torch (supports "lights on", "lights off", "lights of", "turn it on/off", "dark here")
+  const mentionsLight = /\b(light|lights|flashlight|torch|lamp|it)\b/.test(lower);
+  const wantsOn = /\b(turn on|switch on|put on|on|zone|enable|open|need|shine)\b/.test(lower);
+  const wantsOff = /\b(turn off|turn of|switch off|switch of|put off|shut off|off|of|disable|kill|close|stop)\b/.test(lower);
 
   if (
     (mentionsLight && wantsOff) ||
     lower.includes('lights off') ||
     lower.includes('light off') ||
+    lower.includes('lights of') ||
+    lower.includes('light of') ||
     lower.includes('torch off')
   ) {
     return { kind: 'flashlight', enabled: false };
@@ -279,6 +281,7 @@ export function matchLocalIntent(
     (mentionsLight && wantsOn) ||
     lower.includes('lights on') ||
     lower.includes('light on') ||
+    lower.includes('light zone') ||
     lower.includes('torch on') ||
     lower.includes('dark here') ||
     lower.includes('dark in here') ||
