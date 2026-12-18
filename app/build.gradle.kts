@@ -18,8 +18,9 @@ android {
         applicationId = "com.alia.assistant"
         minSdk = 26 // Android 8.0 Oreo+ for broad Tecno, Infinix, Itel, and Samsung support
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        val ciRun = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()
+        versionCode = ciRun ?: 1
+        versionName = if (ciRun != null) "1.0.$ciRun" else "1.0.0"
     }
 
     signingConfigs {
