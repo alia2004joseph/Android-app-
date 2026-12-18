@@ -29,6 +29,10 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.VIBRATE" />
+
+    <!-- Optional Siri-style floating glow over other apps (granted in Settings when enabled) -->
+    <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW" />
 
     <!-- Asked ONLY when user says "Call [contact]" -->
     <uses-permission android:name="android.permission.READ_CONTACTS" />
@@ -119,8 +123,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -132,11 +138,14 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.alia.assistant.intent.LocalIntentMatcher
 import com.alia.assistant.service.AliaListeningService
 import com.alia.assistant.service.AliaServiceState
@@ -624,14 +633,15 @@ private fun AssistantScreen(
             ) {
                 Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Test Alia (5s Command Window)", fontWeight = FontWeight.SemiBold)
+                Text("Test Alia (10s Command Window)", fontWeight = FontWeight.SemiBold)
             }
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Alia uses ~2-5% battery per day · Phone sleeps normally",
+                text = "Alia uses ~2-5% battery per day · Chime + 10s listening window",
                 fontSize = 12.sp,
-                color = AliaColors.TextSecondary
+                color = AliaColors.TextSecondary,
+                textAlign = TextAlign.Center
             )
         }
     }
@@ -717,7 +727,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \\"Hey Alia\\", wait for the glow, then speak within 5 seconds.",
+                text = "Say \\"Hey Alia\\", wait for the chime & glow, then speak within 10 seconds.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -757,9 +767,23 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
 
 @Composable
 private fun SettingsAndBatteryScreen(context: Context) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                overlayGranted = Settings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -769,6 +793,60 @@ private fun SettingsAndBatteryScreen(context: Context) {
             fontWeight = FontWeight.Bold,
             color = AliaColors.TextPrimary
         )
+
+        // Siri-style Floating Listening Overlay card (Display over other apps)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(AliaColors.SurfaceCard)
+                .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(16.dp))
+                .padding(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Siri-Style Floating Overlay",
+                    fontWeight = FontWeight.SemiBold,
+                    color = AliaColors.TextPrimary
+                )
+                if (overlayGranted) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "Enabled",
+                        tint = Color(0xFF22C55E)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = if (overlayGranted) {
+                    "Enabled: Alia pops up a glowing violet listening bar over any app when you say \\"Hey Alia\\"."
+                } else {
+                    "Allow \\"Display over other apps\\" so Alia shows a glowing Siri-style listening bar over any screen."
+                },
+                fontSize = 13.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Button(
+                onClick = {
+                    runCatching {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:\${context.packageName}")
+                        )
+                        context.startActivity(intent)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Text(if (overlayGranted) "Manage Overlay Permission" else "Enable Floating Glow")
+            }
+        }
 
         // Required offline privacy statement for Play Protect transparency
         Column(
@@ -792,7 +870,7 @@ private fun SettingsAndBatteryScreen(context: Context) {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Alia uses ~2-5% battery per day. Swiping away the notification stops background listening.",
+                text = "Chime + vibration cue · Offline voice reply · 10s max command window",
                 fontSize = 12.sp,
                 color = AliaColors.VioletGlow
             )
@@ -830,7 +908,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.alia.assistant.MainActivity
 import com.alia.assistant.intent.LocalIntentMatcher
+import com.alia.assistant.ui.SiriListeningOverlay
 import com.alia.assistant.voice.VoskCommandRecognizer
+import com.alia.assistant.voice.WakeFeedbackHelper
 import com.alia.assistant.voice.WakeWordEngine
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -887,7 +967,7 @@ object AliaServiceState {
  * - Uses START_STICKY so Android restarts the service if reclaimed under memory pressure.
  * - Does NOT acquire any screen wakelock—lets the phone sleep normally.
  * - Runs low-CPU Sherpa-ONNX wake-word detection continuously (~2-5% battery/day).
- * - Only runs full offline Vosk speech recognition for 5 seconds after wake word, then sleeps again.
+ * - Only runs full offline Vosk speech recognition for up to 10 seconds after wake word, then sleeps again.
  * - Attaches a deleteIntent so swiping away the notification cleanly stops background listening.
  */
 class AliaListeningService : Service() {
@@ -895,11 +975,15 @@ class AliaListeningService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var wakeWordEngine: WakeWordEngine
     private lateinit var voskRecognizer: VoskCommandRecognizer
+    private lateinit var wakeFeedbackHelper: WakeFeedbackHelper
+    private lateinit var siriOverlay: SiriListeningOverlay
     private var commandWindowJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        wakeFeedbackHelper = WakeFeedbackHelper(applicationContext)
+        siriOverlay = SiriListeningOverlay(applicationContext)
         wakeWordEngine = WakeWordEngine(
             context = applicationContext,
             onWakeWordTriggered = {
@@ -973,7 +1057,15 @@ class AliaListeningService : Service() {
         }
     }
 
+    private fun updateNotificationText(text: String) {
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildNotification(text))
+        }
+    }
+
     private fun startWakeWordLoop() {
+        updateNotificationText("Alia is listening... Tap to open")
         AliaServiceState.updateState {
             it.copy(
                 isServiceRunning = true,
@@ -988,39 +1080,57 @@ class AliaListeningService : Service() {
      * WAKE WORD HOOK ("Hey Alia"):
      * Called automatically by WakeWordEngine (Sherpa-ONNX KeywordSpotter) when
      * "Hey Alia" is detected, OR called manually when the user taps "Test Alia".
-     * (You can also swap in Porcupine or another wake-word engine here later.)
      *
-     * Important for Tecno/Infinix/Itel MediaTek chipsets:
-     * We explicitly stop WakeWordEngine first so hardware AudioRecord is released
-     * before Vosk opens the 5-second command microphone stream.
+     * Plays an instant soft chime + subtle vibration, pops up the Siri-style
+     * floating glow (when Display over other apps is enabled), opens Vosk for
+     * up to 10 seconds (closing immediately once a command is spoken), speaks
+     * an offline reply, and returns to low-power standby.
      */
     fun onWakeWordDetected() {
         if (commandWindowJob?.isActive == true) return
 
         commandWindowJob = serviceScope.launch {
-            // 1. Release wake-word mic handle so budget phones don't fail AudioRecord init
+            // 1. Instant wake chime + subtle vibration + release wake-word mic handle
+            wakeFeedbackHelper.playWakeChimeAndVibrate()
             wakeWordEngine.stop()
             delay(80L)
 
+            var livePartial = ""
             AliaServiceState.updateState {
                 it.copy(
                     phase = ListeningPhase.COMMAND_WINDOW,
-                    commandSecondsLeft = 5,
+                    commandSecondsLeft = COMMAND_WINDOW_SECONDS,
                     lastHeardText = "Listening...",
                     lastResponseText = ""
                 )
             }
+            updateNotificationText("Listening for your command (10s)...")
+            siriOverlay.showListening(secondsLeft = COMMAND_WINDOW_SECONDS, partialText = "Say a command...")
 
-            // 2. Countdown UI timer alongside 5-second offline Vosk recognition
+            // 2. Countdown UI + overlay timer alongside 10-second offline Vosk recognition
             val countdownJob = launch {
-                for (sec in 5 downTo 1) {
+                for (sec in COMMAND_WINDOW_SECONDS downTo 1) {
                     AliaServiceState.updateState { it.copy(commandSecondsLeft = sec) }
+                    updateNotificationText("Listening for your command (\${sec}s)...")
+                    siriOverlay.updateListening(
+                        secondsLeft = sec,
+                        partialText = livePartial.ifBlank { "Say a command..." }
+                    )
                     delay(1000L)
                 }
             }
 
-            // 3. Run full offline recognition for at most 5,000ms, then sleep again
-            val heardTranscript = voskRecognizer.listenOnceFor5Seconds()
+            // 3. Run full offline recognition for at most 10,000ms (finishes immediately on utterance)
+            val heardTranscript = voskRecognizer.listenOnceFor10Seconds { partial ->
+                livePartial = partial
+                serviceScope.launch {
+                    AliaServiceState.updateState { it.copy(lastHeardText = partial) }
+                    siriOverlay.updateListening(
+                        secondsLeft = AliaServiceState.state.value.commandSecondsLeft,
+                        partialText = partial
+                    )
+                }
+            }
             countdownJob.cancel()
 
             if (!heardTranscript.isNullOrBlank()) {
@@ -1031,17 +1141,21 @@ class AliaListeningService : Service() {
                         lastResponseText = reply
                     )
                 }
+                siriOverlay.showResult(heardTranscript, reply)
+                wakeFeedbackHelper.speakOffline(reply)
             } else {
+                val fallbackMsg = "Returning to low-power standby."
                 AliaServiceState.updateState {
                     it.copy(
                         lastHeardText = "No command heard",
-                        lastResponseText = "Returning to low-power standby."
+                        lastResponseText = fallbackMsg
                     )
                 }
+                siriOverlay.showResult("No command heard", fallbackMsg)
             }
 
             // 4. Resume low-power wake-word loop
-            delay(100L)
+            delay(150L)
             startWakeWordLoop()
         }
     }
@@ -1091,6 +1205,8 @@ class AliaListeningService : Service() {
 
     override fun onDestroy() {
         commandWindowJob?.cancel()
+        siriOverlay.dismiss()
+        wakeFeedbackHelper.release()
         voskRecognizer.release()
         wakeWordEngine.release()
         serviceScope.cancel()
@@ -1105,6 +1221,7 @@ class AliaListeningService : Service() {
     companion object {
         private const val CHANNEL_ID = "alia_listening_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val COMMAND_WINDOW_SECONDS = 10
         private const val ACTION_STOP_BY_SWIPE = "com.alia.assistant.STOP_BY_SWIPE"
         private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
 
@@ -1314,7 +1431,7 @@ class WakeWordEngine(
     category: 'kotlin',
     language: 'kotlin',
     summary:
-      '5-second offline speech recognizer stub using Vosk offline acoustic model (zero Google online speech APIs) with strict timeout cleanup.',
+      '10-second offline speech recognizer using Vosk offline acoustic model with live partial transcript callbacks and immediate completion on spoken command.',
     content: `package com.alia.assistant.voice
 
 import android.content.Context
@@ -1332,18 +1449,18 @@ import org.vosk.android.StorageService
 import java.io.IOException
 
 /**
- * 100% OFFLINE 5-second command window recognizer using Vosk.
- * Never touches Google online SpeechRecognizer or network sockets.
- *
- * Place a compact offline Vosk model (e.g. vosk-model-small-en-us-0.15)
- * inside app/src/main/assets/model-en-us to enable live offline transcription.
+ * 100% OFFLINE 10-second max command window recognizer using Vosk.
+ * Completes immediately as soon as the user finishes speaking a command,
+ * or sleeps automatically after 10 seconds to save battery.
  */
 class VoskCommandRecognizer(private val context: Context) {
 
     private var voskModel: Model? = null
     private var speechService: SpeechService? = null
 
-    suspend fun listenOnceFor5Seconds(): String? = withContext(Dispatchers.IO) {
+    suspend fun listenOnceFor10Seconds(
+        onPartialText: (String) -> Unit = {}
+    ): String? = withContext(Dispatchers.IO) {
         val model = ensureModelLoaded() ?: run {
             Log.i(TAG, "No offline Vosk model bundled at assets/model-en-us; returning null.")
             return@withContext null
@@ -1356,17 +1473,22 @@ class VoskCommandRecognizer(private val context: Context) {
             speechService = SpeechService(recognizer, 16000.0f)
 
             speechService?.startListening(object : RecognitionListener {
-                override fun onPartialResult(hypothesis: String?) = Unit
+                override fun onPartialResult(hypothesis: String?) {
+                    val partial = parseVoskField(hypothesis, "partial")
+                    if (!partial.isNullOrBlank()) {
+                        onPartialText(partial)
+                    }
+                }
 
                 override fun onResult(hypothesis: String?) {
-                    val text = parseVoskText(hypothesis)
+                    val text = parseVoskField(hypothesis, "text")
                     if (!text.isNullOrBlank() && !resultDeferred.isCompleted) {
                         resultDeferred.complete(text)
                     }
                 }
 
                 override fun onFinalResult(hypothesis: String?) {
-                    val text = parseVoskText(hypothesis)
+                    val text = parseVoskField(hypothesis, "text")
                     if (!resultDeferred.isCompleted) {
                         resultDeferred.complete(text)
                     }
@@ -1381,8 +1503,8 @@ class VoskCommandRecognizer(private val context: Context) {
                 }
             })
 
-            // Strict 5-second energy budget: stop listening immediately after 5,000ms
-            withTimeoutOrNull(5_000L) {
+            // Strict 10-second max energy budget: closes early on command, sleeps after 10,000ms
+            withTimeoutOrNull(10_000L) {
                 resultDeferred.await()
             }
         } catch (e: IOException) {
@@ -1412,10 +1534,10 @@ class VoskCommandRecognizer(private val context: Context) {
         return deferred.await()
     }
 
-    private fun parseVoskText(json: String?): String? {
+    private fun parseVoskField(json: String?, field: String): String? {
         if (json.isNullOrBlank()) return null
         return runCatching {
-            JSONObject(json).optString("text").trim().takeIf { it.isNotEmpty() }
+            JSONObject(json).optString(field).trim().takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
 
@@ -1436,6 +1558,330 @@ class VoskCommandRecognizer(private val context: Context) {
     companion object {
         private const val TAG = "VoskCommandRecognizer"
     }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/voice/WakeFeedbackHelper.kt',
+    name: 'WakeFeedbackHelper.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'Plays a soft 2-tone wake chime via AudioTrack, triggers a gentle 45ms vibration, and speaks offline replies via Android TextToSpeech.',
+    content: `package com.alia.assistant.voice
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFormat
+import android.media.AudioTrack
+import android.os.Build
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
+import android.speech.tts.TextToSpeech
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.sin
+
+class WakeFeedbackHelper(private val context: Context) {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private var tts: TextToSpeech? = null
+    @Volatile
+    private var ttsReady = false
+
+    init {
+        runCatching {
+            tts = TextToSpeech(context) { status ->
+                if (status == TextToSpeech.SUCCESS) {
+                    runCatching {
+                        tts?.language = Locale.getDefault()
+                        ttsReady = true
+                    }
+                }
+            }
+        }
+    }
+
+    fun playWakeChimeAndVibrate() {
+        vibrateBriefly()
+        scope.launch {
+            playSoftAscendingChime()
+        }
+    }
+
+    fun speakOffline(text: String) {
+        if (!ttsReady || text.isBlank()) return
+        runCatching {
+            tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "alia_reply")
+        }
+    }
+
+    private fun vibrateBriefly() {
+        runCatching {
+            val effect = VibrationEffect.createOneShot(45L, VibrationEffect.DEFAULT_AMPLITUDE)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val mgr = context.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as VibratorManager
+                mgr.defaultVibrator.vibrate(effect)
+            } else {
+                val vibrator = context.getSystemService(Vibrator::class.java)
+                vibrator?.vibrate(effect)
+            }
+        }
+    }
+
+    private suspend fun playSoftAscendingChime() {
+        runCatching {
+            val sampleRate = 22050
+            val noteSamples = (sampleRate * 0.11).toInt()
+            val totalSamples = noteSamples * 2
+            val buffer = ShortArray(totalSamples)
+
+            val freqs = doubleArrayOf(587.33, 880.0) // D5 -> A5 gentle chime
+            for (n in 0..1) {
+                val freq = freqs[n]
+                val offset = n * noteSamples
+                for (i in 0 until noteSamples) {
+                    val env = sin(PI * i / noteSamples)
+                    val wave = sin(2.0 * PI * freq * i / sampleRate)
+                    buffer[offset + i] = (wave * env * 0.28 * Short.MAX_VALUE).toInt().toShort()
+                }
+            }
+
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ASSISTANCE_SONIFICATION)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                        .build()
+                )
+                .setBufferSizeInBytes(buffer.size * 2)
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .build()
+
+            track.write(buffer, 0, buffer.size)
+            track.play()
+            delay(260L)
+            track.stop()
+            track.release()
+        }
+    }
+
+    fun release() {
+        scope.cancel()
+        runCatching {
+            tts?.stop()
+            tts?.shutdown()
+        }
+        tts = null
+        ttsReady = false
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/ui/SiriListeningOverlay.kt',
+    name: 'SiriListeningOverlay.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'Floating Siri-style glowing violet listening pill displayed over any app via WindowManager when Display over other apps is enabled.',
+    content: `package com.alia.assistant.ui
+
+import android.animation.ObjectAnimator
+import android.animation.PropertyValuesHolder
+import android.animation.ValueAnimator
+import android.content.Context
+import android.content.Intent
+import android.graphics.Color
+import android.graphics.PixelFormat
+import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
+import android.provider.Settings
+import android.text.TextUtils
+import android.util.TypedValue
+import android.view.Gravity
+import android.view.View
+import android.view.WindowManager
+import android.widget.LinearLayout
+import android.widget.TextView
+import com.alia.assistant.MainActivity
+
+/**
+ * Displays a sleek, glowing violet listening pill over any app when "Hey Alia"
+ * is detected (if the user enabled "Display over other apps" in Settings).
+ */
+class SiriListeningOverlay(private val context: Context) {
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private var rootView: LinearLayout? = null
+    private var orbView: View? = null
+    private var titleView: TextView? = null
+    private var subtitleView: TextView? = null
+    private var pulseAnimator: ObjectAnimator? = null
+    private val autoDismissRunnable = Runnable { dismissInternal() }
+
+    fun showListening(secondsLeft: Int, partialText: String) {
+        mainHandler.post {
+            mainHandler.removeCallbacks(autoDismissRunnable)
+            if (!Settings.canDrawOverlays(context)) return@post
+            ensureViewAdded()
+            titleView?.text = "Alia is listening · \${secondsLeft}s"
+            subtitleView?.text = partialText
+        }
+    }
+
+    fun updateListening(secondsLeft: Int, partialText: String) {
+        mainHandler.post {
+            if (rootView == null) return@post
+            titleView?.text = "Alia is listening · \${secondsLeft}s"
+            subtitleView?.text = partialText
+        }
+    }
+
+    fun showResult(heard: String, reply: String) {
+        mainHandler.post {
+            mainHandler.removeCallbacks(autoDismissRunnable)
+            if (rootView == null) return@post
+            titleView?.text = heard
+            subtitleView?.text = reply
+            mainHandler.postDelayed(autoDismissRunnable, 2200L)
+        }
+    }
+
+    fun dismiss() {
+        mainHandler.post {
+            mainHandler.removeCallbacks(autoDismissRunnable)
+            dismissInternal()
+        }
+    }
+
+    private fun ensureViewAdded() {
+        if (rootView != null) return
+
+        val container = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(14))
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = dp(28).toFloat()
+                setColor(Color.parseColor("#F2171128"))
+                setStroke(dp(2), Color.parseColor("#A78BFA"))
+            }
+            elevation = dp(16).toFloat()
+            setOnClickListener {
+                runCatching {
+                    val intent = Intent(context, MainActivity::class.java).apply {
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+                    }
+                    context.startActivity(intent)
+                }
+            }
+        }
+
+        val orb = View(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#A78BFA"))
+            }
+        }
+        val orbParams = LinearLayout.LayoutParams(dp(20), dp(20)).apply {
+            marginEnd = dp(14)
+        }
+        container.addView(orb, orbParams)
+
+        val textStack = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        val title = TextView(context).apply {
+            setTextColor(Color.parseColor("#F3F0FF"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+            setTypeface(typeface, android.graphics.Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        val subtitle = TextView(context).apply {
+            setTextColor(Color.parseColor("#C4B5FD"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        textStack.addView(title)
+        textStack.addView(subtitle)
+        container.addView(
+            textStack,
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        )
+
+        val pillWidth = (context.resources.displayMetrics.widthPixels - dp(32)).coerceAtLeast(dp(240))
+        val params = WindowManager.LayoutParams(
+            pillWidth,
+            WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            y = dp(48)
+        }
+
+        runCatching {
+            windowManager.addView(container, params)
+            rootView = container
+            orbView = orb
+            titleView = title
+            subtitleView = subtitle
+            pulseAnimator = ObjectAnimator.ofPropertyValuesHolder(
+                orb,
+                PropertyValuesHolder.ofFloat(View.SCALE_X, 1f, 1.35f),
+                PropertyValuesHolder.ofFloat(View.SCALE_Y, 1f, 1.35f),
+                PropertyValuesHolder.ofFloat(View.ALPHA, 1f, 0.55f)
+            ).apply {
+                duration = 550L
+                repeatCount = ValueAnimator.INFINITE
+                repeatMode = ValueAnimator.REVERSE
+                start()
+            }
+        }
+    }
+
+    private fun dismissInternal() {
+        pulseAnimator?.cancel()
+        pulseAnimator = null
+        val view = rootView
+        rootView = null
+        orbView = null
+        titleView = null
+        subtitleView = null
+        if (view != null) {
+            runCatching { windowManager.removeView(view) }
+        }
+    }
+
+    private fun dp(value: Int): Int =
+        TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP,
+            value.toFloat(),
+            context.resources.displayMetrics
+        ).toInt()
 }
 `,
   },
@@ -1910,7 +2356,7 @@ dependencies {
     // 100% open-source offline Sherpa-ONNX KWS AAR (placed in app/libs/ by CI or locally)
     implementation(files("libs/sherpa-onnx-2.0.4.aar"))
 
-    // 100% offline Vosk speech recognizer for the 5-second command window
+    // 100% offline Vosk speech recognizer for the 10-second command window
     implementation("com.alphacephei:vosk-android:0.3.47")
 }
 `,
@@ -2156,10 +2602,10 @@ keyPassword=CHANGE_ME
 
 ## Architecture Highlights
 - **Zero INTERNET permission**: \`AndroidManifest.xml\` explicitly removes \`android.permission.INTERNET\` via \`tools:node="remove"\`.
-- **Zero Accounts or API Keys**: Uses open-source **Sherpa-ONNX Keyword Spotting** (3.3M Zipformer) for \`"Hey Alia"\` and **Vosk** for the 5-second offline command window.
+- **Zero Accounts or API Keys**: Uses open-source **Sherpa-ONNX Keyword Spotting** (3.3M Zipformer) for \`"Hey Alia"\` and **Vosk** for the 10-second offline command window.
 - **Two-Stage Low Battery Pipeline**:
   1. \`AliaListeningService\` (\`START_STICKY\`, \`foregroundServiceType="microphone"\`, zero screen wakelocks) runs \`WakeWordEngine\` continuously.
-  2. When \`onWakeWordDetected()\` fires, \`WakeWordEngine\` releases the mic cleanly, \`VoskCommandRecognizer\` opens for a strict **5-second** command window, \`LocalIntentMatcher\` executes the command locally, and the service returns to sleep.
+  2. When \`onWakeWordDetected()\` fires, Alia plays a soft wake chime + vibration, shows a Siri-style floating glow over any app, opens \`VoskCommandRecognizer\` for up to **10 seconds** (closing immediately once you speak), speaks an offline reply, and returns to sleep.
 - **Progressive One-by-One Permissions**:
   - First launch requests **only** \`RECORD_AUDIO\`.
   - \`READ_CONTACTS\` + \`CALL_PHONE\` are requested only when saying \`"Call [contact]"\`.

@@ -17,7 +17,9 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.alia.assistant.MainActivity
 import com.alia.assistant.intent.LocalIntentMatcher
+import com.alia.assistant.ui.SiriListeningOverlay
 import com.alia.assistant.voice.VoskCommandRecognizer
+import com.alia.assistant.voice.WakeFeedbackHelper
 import com.alia.assistant.voice.WakeWordEngine
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -74,7 +76,7 @@ object AliaServiceState {
  * - Uses START_STICKY so Android restarts the service if reclaimed under memory pressure.
  * - Does NOT acquire any screen wakelock—lets the phone sleep normally.
  * - Runs low-CPU Sherpa-ONNX wake-word detection continuously (~2-5% battery/day).
- * - Only runs full offline Vosk speech recognition for 5 seconds after wake word, then sleeps again.
+ * - Only runs full offline Vosk speech recognition for up to 10 seconds after wake word, then sleeps again.
  * - Attaches a deleteIntent so swiping away the notification cleanly stops background listening.
  */
 class AliaListeningService : Service() {
@@ -82,11 +84,15 @@ class AliaListeningService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var wakeWordEngine: WakeWordEngine
     private lateinit var voskRecognizer: VoskCommandRecognizer
+    private lateinit var wakeFeedbackHelper: WakeFeedbackHelper
+    private lateinit var siriOverlay: SiriListeningOverlay
     private var commandWindowJob: Job? = null
 
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        wakeFeedbackHelper = WakeFeedbackHelper(applicationContext)
+        siriOverlay = SiriListeningOverlay(applicationContext)
         wakeWordEngine = WakeWordEngine(
             context = applicationContext,
             onWakeWordTriggered = {
@@ -160,7 +166,15 @@ class AliaListeningService : Service() {
         }
     }
 
+    private fun updateNotificationText(text: String) {
+        runCatching {
+            val manager = getSystemService(NotificationManager::class.java)
+            manager.notify(NOTIFICATION_ID, buildNotification(text))
+        }
+    }
+
     private fun startWakeWordLoop() {
+        updateNotificationText("Alia is listening... Tap to open")
         AliaServiceState.updateState {
             it.copy(
                 isServiceRunning = true,
@@ -175,39 +189,57 @@ class AliaListeningService : Service() {
      * WAKE WORD HOOK ("Hey Alia"):
      * Called automatically by WakeWordEngine (Sherpa-ONNX KeywordSpotter) when
      * "Hey Alia" is detected, OR called manually when the user taps "Test Alia".
-     * (You can also swap in Porcupine or another wake-word engine here later.)
      *
-     * Important for Tecno/Infinix/Itel MediaTek chipsets:
-     * We explicitly stop WakeWordEngine first so hardware AudioRecord is released
-     * before Vosk opens the 5-second command microphone stream.
+     * Plays an instant soft chime + subtle vibration, pops up the Siri-style
+     * floating glow (when Display over other apps is enabled), opens Vosk for
+     * up to 10 seconds (closing immediately once a command is spoken), speaks
+     * an offline reply, and returns to low-power standby.
      */
     fun onWakeWordDetected() {
         if (commandWindowJob?.isActive == true) return
 
         commandWindowJob = serviceScope.launch {
-            // 1. Release wake-word mic handle so budget phones don't fail AudioRecord init
+            // 1. Instant wake chime + subtle vibration + release wake-word mic handle
+            wakeFeedbackHelper.playWakeChimeAndVibrate()
             wakeWordEngine.stop()
             delay(80L)
 
+            var livePartial = ""
             AliaServiceState.updateState {
                 it.copy(
                     phase = ListeningPhase.COMMAND_WINDOW,
-                    commandSecondsLeft = 5,
+                    commandSecondsLeft = COMMAND_WINDOW_SECONDS,
                     lastHeardText = "Listening...",
                     lastResponseText = ""
                 )
             }
+            updateNotificationText("Listening for your command (10s)...")
+            siriOverlay.showListening(secondsLeft = COMMAND_WINDOW_SECONDS, partialText = "Say a command...")
 
-            // 2. Countdown UI timer alongside 5-second offline Vosk recognition
+            // 2. Countdown UI + overlay timer alongside 10-second offline Vosk recognition
             val countdownJob = launch {
-                for (sec in 5 downTo 1) {
+                for (sec in COMMAND_WINDOW_SECONDS downTo 1) {
                     AliaServiceState.updateState { it.copy(commandSecondsLeft = sec) }
+                    updateNotificationText("Listening for your command (${sec}s)...")
+                    siriOverlay.updateListening(
+                        secondsLeft = sec,
+                        partialText = livePartial.ifBlank { "Say a command..." }
+                    )
                     delay(1000L)
                 }
             }
 
-            // 3. Run full offline recognition for at most 5,000ms, then sleep again
-            val heardTranscript = voskRecognizer.listenOnceFor5Seconds()
+            // 3. Run full offline recognition for at most 10,000ms (finishes immediately on utterance)
+            val heardTranscript = voskRecognizer.listenOnceFor10Seconds { partial ->
+                livePartial = partial
+                serviceScope.launch {
+                    AliaServiceState.updateState { it.copy(lastHeardText = partial) }
+                    siriOverlay.updateListening(
+                        secondsLeft = AliaServiceState.state.value.commandSecondsLeft,
+                        partialText = partial
+                    )
+                }
+            }
             countdownJob.cancel()
 
             if (!heardTranscript.isNullOrBlank()) {
@@ -218,17 +250,21 @@ class AliaListeningService : Service() {
                         lastResponseText = reply
                     )
                 }
+                siriOverlay.showResult(heardTranscript, reply)
+                wakeFeedbackHelper.speakOffline(reply)
             } else {
+                val fallbackMsg = "Returning to low-power standby."
                 AliaServiceState.updateState {
                     it.copy(
                         lastHeardText = "No command heard",
-                        lastResponseText = "Returning to low-power standby."
+                        lastResponseText = fallbackMsg
                     )
                 }
+                siriOverlay.showResult("No command heard", fallbackMsg)
             }
 
             // 4. Resume low-power wake-word loop
-            delay(100L)
+            delay(150L)
             startWakeWordLoop()
         }
     }
@@ -278,6 +314,8 @@ class AliaListeningService : Service() {
 
     override fun onDestroy() {
         commandWindowJob?.cancel()
+        siriOverlay.dismiss()
+        wakeFeedbackHelper.release()
         voskRecognizer.release()
         wakeWordEngine.release()
         serviceScope.cancel()
@@ -292,6 +330,7 @@ class AliaListeningService : Service() {
     companion object {
         private const val CHANNEL_ID = "alia_listening_channel"
         private const val NOTIFICATION_ID = 1001
+        private const val COMMAND_WINDOW_SECONDS = 10
         private const val ACTION_STOP_BY_SWIPE = "com.alia.assistant.STOP_BY_SWIPE"
         private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
 

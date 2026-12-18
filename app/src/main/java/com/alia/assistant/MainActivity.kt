@@ -24,8 +24,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
@@ -37,11 +39,14 @@ import androidx.compose.ui.draw.scale
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import com.alia.assistant.intent.LocalIntentMatcher
 import com.alia.assistant.service.AliaListeningService
 import com.alia.assistant.service.AliaServiceState
@@ -529,14 +534,15 @@ private fun AssistantScreen(
             ) {
                 Icon(Icons.Rounded.PlayArrow, contentDescription = null)
                 Spacer(modifier = Modifier.width(8.dp))
-                Text("Test Alia (5s Command Window)", fontWeight = FontWeight.SemiBold)
+                Text("Test Alia (10s Command Window)", fontWeight = FontWeight.SemiBold)
             }
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Alia uses ~2-5% battery per day · Phone sleeps normally",
+                text = "Alia uses ~2-5% battery per day · Chime + 10s listening window",
                 fontSize = 12.sp,
-                color = AliaColors.TextSecondary
+                color = AliaColors.TextSecondary,
+                textAlign = TextAlign.Center
             )
         }
     }
@@ -622,7 +628,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \"Hey Alia\", wait for the glow, then speak within 5 seconds.",
+                text = "Say \"Hey Alia\", wait for the chime & glow, then speak within 10 seconds.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -662,9 +668,23 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
 
 @Composable
 private fun SettingsAndBatteryScreen(context: Context) {
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var overlayGranted by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                overlayGranted = Settings.canDrawOverlays(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .verticalScroll(rememberScrollState())
             .padding(20.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp)
     ) {
@@ -674,6 +694,60 @@ private fun SettingsAndBatteryScreen(context: Context) {
             fontWeight = FontWeight.Bold,
             color = AliaColors.TextPrimary
         )
+
+        // Siri-style Floating Listening Overlay card (Display over other apps)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(16.dp))
+                .background(AliaColors.SurfaceCard)
+                .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(16.dp))
+                .padding(16.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Siri-Style Floating Overlay",
+                    fontWeight = FontWeight.SemiBold,
+                    color = AliaColors.TextPrimary
+                )
+                if (overlayGranted) {
+                    Icon(
+                        imageVector = Icons.Rounded.CheckCircle,
+                        contentDescription = "Enabled",
+                        tint = Color(0xFF22C55E)
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = if (overlayGranted) {
+                    "Enabled: Alia pops up a glowing violet listening bar over any app when you say \"Hey Alia\"."
+                } else {
+                    "Allow \"Display over other apps\" so Alia shows a glowing Siri-style listening bar over any screen."
+                },
+                fontSize = 13.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(10.dp))
+            Button(
+                onClick = {
+                    runCatching {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                            Uri.parse("package:${context.packageName}")
+                        )
+                        context.startActivity(intent)
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Text(if (overlayGranted) "Manage Overlay Permission" else "Enable Floating Glow")
+            }
+        }
 
         // Required offline privacy statement for Play Protect transparency
         Column(
@@ -697,7 +771,7 @@ private fun SettingsAndBatteryScreen(context: Context) {
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Alia uses ~2-5% battery per day. Swiping away the notification stops background listening.",
+                text = "Chime + vibration cue · Offline voice reply · 10s max command window",
                 fontSize = 12.sp,
                 color = AliaColors.VioletGlow
             )

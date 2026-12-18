@@ -83,6 +83,6 @@ dependencies {
     // 100% open-source offline Sherpa-ONNX KWS AAR (placed in app/libs/ by CI or locally)
     implementation(files("libs/sherpa-onnx-2.0.4.aar"))
 
-    // 100% offline Vosk speech recognizer for the 5-second command window
+    // 100% offline Vosk speech recognizer for the 10-second command window
     implementation("com.alphacephei:vosk-android:0.3.47")
 }

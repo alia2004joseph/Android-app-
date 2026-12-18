@@ -3,7 +3,8 @@ export type PermissionKey =
   | 'postNotifications'
   | 'readContacts'
   | 'callPhone'
-  | 'scheduleExactAlarm';
+  | 'scheduleExactAlarm'
+  | 'displayOverApps';
 
 export type PermissionsState = Record<PermissionKey, boolean>;
 

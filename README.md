@@ -2,10 +2,10 @@
 
 ## Architecture Highlights
 - **Zero INTERNET permission**: `AndroidManifest.xml` explicitly removes `android.permission.INTERNET` via `tools:node="remove"`.
-- **Zero Accounts or API Keys**: Uses open-source **Sherpa-ONNX Keyword Spotting** (3.3M Zipformer) for `"Hey Alia"` and **Vosk** for the 5-second offline command window.
+- **Zero Accounts or API Keys**: Uses open-source **Sherpa-ONNX Keyword Spotting** (3.3M Zipformer) for `"Hey Alia"` and **Vosk** for the 10-second offline command window.
 - **Two-Stage Low Battery Pipeline**:
   1. `AliaListeningService` (`START_STICKY`, `foregroundServiceType="microphone"`, zero screen wakelocks) runs `WakeWordEngine` continuously.
-  2. When `onWakeWordDetected()` fires, `WakeWordEngine` releases the mic cleanly, `VoskCommandRecognizer` opens for a strict **5-second** command window, `LocalIntentMatcher` executes the command locally, and the service returns to sleep.
+  2. When `onWakeWordDetected()` fires, Alia plays a soft wake chime + vibration, shows a Siri-style floating glow over any app, opens `VoskCommandRecognizer` for up to **10 seconds** (closing immediately once you speak), speaks an offline reply, and returns to sleep.
 - **Progressive One-by-One Permissions**:
   - First launch requests **only** `RECORD_AUDIO`.
   - `READ_CONTACTS` + `CALL_PHONE` are requested only when saying `"Call [contact]"`.

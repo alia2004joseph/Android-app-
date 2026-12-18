@@ -38,6 +38,7 @@ const DEFAULT_PERSISTED: PersistedState = {
     readContacts: false,
     callPhone: false,
     scheduleExactAlarm: false,
+    displayOverApps: true,
   },
   batteryChecklist: {
     batteryOptimizationUnrestricted: false,
@@ -171,17 +172,44 @@ export default function App() {
     setLastResponse('AliaListeningService started offline.');
   };
 
+  const playSimulatorChime = () => {
+    try {
+      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      if (!AudioCtx) return;
+      const ctx = new AudioCtx();
+      const now = ctx.currentTime;
+      [587.33, 880].forEach((freq, idx) => {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.value = freq;
+        const start = now + idx * 0.1;
+        gain.gain.setValueAtTime(0.0001, start);
+        gain.gain.exponentialRampToValueAtTime(0.12, start + 0.03);
+        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.12);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(start);
+        osc.stop(start + 0.13);
+      });
+      window.setTimeout(() => void ctx.close().catch(() => {}), 450);
+    } catch {
+      // AudioContext unavailable or blocked
+    }
+  };
+
   const handleTriggerWakeWord = useCallback(() => {
     if (!permissions.recordAudio) return;
 
+    playSimulatorChime();
     clearCommandTimer();
     setNotificationPresent(true);
     setPhase('command_window');
-    setSecondsLeft(5);
+    setSecondsLeft(10);
     setLastHeard('Listening for command...');
     setLastResponse('');
 
-    let remaining = 5;
+    let remaining = 10;
     windowTimerRef.current = window.setInterval(() => {
       remaining -= 1;
       if (remaining <= 0) {
@@ -189,7 +217,7 @@ export default function App() {
         setSecondsLeft(0);
         setPhase((current) => (current === 'command_window' ? 'wake_listening' : current));
         setLastHeard((prev) =>
-          prev === 'Listening for command...' ? 'No command heard (5s timeout)' : prev,
+          prev === 'Listening for command...' ? 'No command heard (10s timeout)' : prev,
         );
         setLastResponse((prev) => prev || 'Returned to low-power wake-word standby.');
       } else {
@@ -491,8 +519,8 @@ export default function App() {
               Offline Android Voice Assistant in Kotlin &amp; Jetpack Compose
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-[#A69CC4]">
-              Zero internet permission · Sherpa-ONNX &ldquo;Hey Alia&rdquo; wake-word loop ·
-              5-second Vosk command window · Built for Tecno, Infinix, Itel, and Samsung phones.
+              Zero internet permission · Sherpa-ONNX &ldquo;Hey Alia&rdquo; wake-word loop · Chime
+              + Siri-style glow · 10-second Vosk command window.
             </p>
           </div>
 
@@ -534,6 +562,12 @@ export default function App() {
               onResumeService={handleResumeService}
               onToggleScreenLock={() => setScreenLocked((prev) => !prev)}
               onCompleteBatteryStep={handleCompleteBatteryStep}
+              onToggleDisplayOverApps={() =>
+                setPermissions((prev) => ({
+                  ...prev,
+                  displayOverApps: !prev.displayOverApps,
+                }))
+              }
               onCloseAppPreview={() => setActiveAppPreview(null)}
               onEndCallPreview={() => setActiveCallPreview(null)}
             />
@@ -693,8 +727,9 @@ export default function App() {
                       <code className="font-mono-tabular text-violet-300">
                         onWakeWordDetected()
                       </code>
-                      , pauses to free the single hardware mic stream, runs Vosk for strictly 5
-                      seconds, then returns to sleep (~2–5% battery/day).
+                      , plays a wake chime + vibration, shows the floating violet overlay, runs Vosk
+                      for up to 10 seconds (stopping immediately once you speak), then sleeps
+                      (~2–5% battery/day).
                     </p>
                   </div>
 

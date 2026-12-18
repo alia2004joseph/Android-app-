@@ -58,6 +58,7 @@ interface AndroidPhoneSimulatorProps {
   onResumeService: () => void;
   onToggleScreenLock: () => void;
   onCompleteBatteryStep: (step: BatteryStepKey) => void;
+  onToggleDisplayOverApps: () => void;
   onCloseAppPreview: () => void;
   onEndCallPreview: () => void;
 }
@@ -97,6 +98,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
   onResumeService,
   onToggleScreenLock,
   onCompleteBatteryStep,
+  onToggleDisplayOverApps,
   onCloseAppPreview,
   onEndCallPreview,
 }) => {
@@ -271,7 +273,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           : phase === 'stopped_by_swipe'
                             ? 'Listening stopped · Notification was swiped away'
                             : isCommandWindow
-                              ? `5s command window active · ${secondsLeft}.0s left`
+                              ? `10s command window active · ${secondsLeft}.0s left`
                               : isWakeListening
                                 ? 'Say "Hey Alia" · 100% offline'
                                 : 'Standby · Tap Test Alia'}
@@ -368,7 +370,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           onChange={(e) => setCustomPhrase(e.target.value)}
                           placeholder={
                             isCommandWindow
-                              ? 'Speak/type command now (5s window)...'
+                              ? 'Speak/type command now (10s window)...'
                               : 'Type command or tap Test Alia...'
                           }
                           className="min-h-[44px] flex-1 rounded-xl border border-[#261D40] bg-[#130D24] px-3.5 text-xs text-[#F3F0FF] placeholder-[#7B6F9C] focus:border-violet-500 focus:outline-none"
@@ -402,11 +404,11 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                         className="flex min-h-[46px] w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-violet-500 disabled:cursor-not-allowed disabled:opacity-45"
                       >
                         <Play className="h-4 w-4" />
-                        Test Alia (onWakeWordDetected)
+                        Test Alia (10s Command Window)
                       </button>
 
                       <p className="text-center text-[11px] text-[#A69CC4]">
-                        Alia uses ~2-5% battery per day · Low-CPU wake word, 5s command sleep
+                        Chime + subtle vibrate · 10s max window (~2–5% battery/day)
                       </p>
                     </div>
                   </div>
@@ -508,6 +510,34 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                       </p>
                     </div>
 
+                    {/* Siri-Style Floating Overlay Card */}
+                    <div className="rounded-2xl border border-[#261D40] bg-[#171128] p-4">
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-sm font-semibold text-[#F3F0FF]">
+                          Siri-Style Floating Overlay
+                        </span>
+                        {permissions.displayOverApps && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-medium text-emerald-400">
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            Enabled
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-1 text-xs leading-relaxed text-[#A69CC4]">
+                        Shows a glowing violet listening bar over any app when &ldquo;Hey Alia&rdquo;
+                        triggers, paired with a chime and gentle vibration.
+                      </p>
+                      <button
+                        type="button"
+                        onClick={onToggleDisplayOverApps}
+                        className="mt-2.5 inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-violet-600 px-3.5 py-2 text-xs font-medium text-white transition-colors hover:bg-violet-500"
+                      >
+                        {permissions.displayOverApps
+                          ? 'Overlay Enabled (Tap to Toggle)'
+                          : 'Enable Floating Glow'}
+                      </button>
+                    </div>
+
                     {/* Privacy & Play Protect Description */}
                     <div className="rounded-2xl border border-[#261D40] bg-[#171128] p-4">
                       <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F0FF]">
@@ -519,9 +549,9 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                         permission.
                       </p>
                       <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 border-t border-[#261D40] pt-2.5 text-[11px] text-[#A69CC4]">
-                        <span>Alia uses ~2-5% battery per day</span>
+                        <span>Chime + vibrate + offline voice reply</span>
                         <span aria-hidden="true">·</span>
-                        <span>INTERNET permission: Removed</span>
+                        <span>10s max command window</span>
                       </div>
                     </div>
 
@@ -1004,6 +1034,20 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                 className="mx-auto mb-1 h-1.5 w-16 rounded-full bg-[#3A2E5C]"
                 aria-label="Close notification shade"
               />
+            </div>
+          )}
+          {/* Siri-Style Floating Glowing Listening Pill (Over Any Screen) */}
+          {isCommandWindow && permissions.displayOverApps && !screenLocked && !shadeOpen && (
+            <div className="pointer-events-none absolute inset-x-4 bottom-20 z-30 flex items-center gap-3 rounded-full border-2 border-violet-400 bg-[#171128]/95 px-4 py-3 shadow-[0_0_28px_rgba(167,139,250,0.45)]">
+              <span className="h-4 w-4 shrink-0 rounded-full bg-violet-400 orb-active-pulse" />
+              <div className="min-w-0 flex-1">
+                <p className="truncate text-xs font-bold text-[#F3F0FF]">
+                  Alia is listening · {secondsLeft}s
+                </p>
+                <p className="truncate text-[11px] text-violet-300">
+                  Chime + vibrate · Say a command...
+                </p>
+              </div>
             </div>
           )}
         </div>

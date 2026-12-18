@@ -15,18 +15,18 @@ import org.vosk.android.StorageService
 import java.io.IOException
 
 /**
- * 100% OFFLINE 5-second command window recognizer using Vosk.
- * Never touches Google online SpeechRecognizer or network sockets.
- *
- * Place a compact offline Vosk model (e.g. vosk-model-small-en-us-0.15)
- * inside app/src/main/assets/model-en-us to enable live offline transcription.
+ * 100% OFFLINE 10-second max command window recognizer using Vosk.
+ * Completes immediately as soon as the user finishes speaking a command,
+ * or sleeps automatically after 10 seconds to save battery.
  */
 class VoskCommandRecognizer(private val context: Context) {
 
     private var voskModel: Model? = null
     private var speechService: SpeechService? = null
 
-    suspend fun listenOnceFor5Seconds(): String? = withContext(Dispatchers.IO) {
+    suspend fun listenOnceFor10Seconds(
+        onPartialText: (String) -> Unit = {}
+    ): String? = withContext(Dispatchers.IO) {
         val model = ensureModelLoaded() ?: run {
             Log.i(TAG, "No offline Vosk model bundled at assets/model-en-us; returning null.")
             return@withContext null
@@ -39,17 +39,22 @@ class VoskCommandRecognizer(private val context: Context) {
             speechService = SpeechService(recognizer, 16000.0f)
 
             speechService?.startListening(object : RecognitionListener {
-                override fun onPartialResult(hypothesis: String?) = Unit
+                override fun onPartialResult(hypothesis: String?) {
+                    val partial = parseVoskField(hypothesis, "partial")
+                    if (!partial.isNullOrBlank()) {
+                        onPartialText(partial)
+                    }
+                }
 
                 override fun onResult(hypothesis: String?) {
-                    val text = parseVoskText(hypothesis)
+                    val text = parseVoskField(hypothesis, "text")
                     if (!text.isNullOrBlank() && !resultDeferred.isCompleted) {
                         resultDeferred.complete(text)
                     }
                 }
 
                 override fun onFinalResult(hypothesis: String?) {
-                    val text = parseVoskText(hypothesis)
+                    val text = parseVoskField(hypothesis, "text")
                     if (!resultDeferred.isCompleted) {
                         resultDeferred.complete(text)
                     }
@@ -64,8 +69,8 @@ class VoskCommandRecognizer(private val context: Context) {
                 }
             })
 
-            // Strict 5-second energy budget: stop listening immediately after 5,000ms
-            withTimeoutOrNull(5_000L) {
+            // Strict 10-second max energy budget: closes early on command, sleeps after 10,000ms
+            withTimeoutOrNull(10_000L) {
                 resultDeferred.await()
             }
         } catch (e: IOException) {
@@ -95,10 +100,10 @@ class VoskCommandRecognizer(private val context: Context) {
         return deferred.await()
     }
 
-    private fun parseVoskText(json: String?): String? {
+    private fun parseVoskField(json: String?, field: String): String? {
         if (json.isNullOrBlank()) return null
         return runCatching {
-            JSONObject(json).optString("text").trim().takeIf { it.isNotEmpty() }
+            JSONObject(json).optString(field).trim().takeIf { it.isNotEmpty() }
         }.getOrNull()
     }
 
