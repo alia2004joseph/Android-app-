@@ -53,6 +53,16 @@ import com.alia.assistant.ui.BatterySetupScreen
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                getSharedPreferences("alia_diag", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("last_crash", throwable.stackTraceToString().take(1800))
+                    .commit()
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
         super.onCreate(savedInstanceState)
         setContent {
             AliaTheme {
@@ -73,6 +83,8 @@ private fun AliaAppRoot() {
     // Pending command held while asking just-in-time Contacts/Call or Exact Alarm permission
     var pendingCallCommand by remember { mutableStateOf<String?>(null) }
     var pendingAlarmCommand by remember { mutableStateOf<String?>(null) }
+    val diagPrefs = remember { context.getSharedPreferences("alia_diag", Context.MODE_PRIVATE) }
+    var lastCrashMessage by remember { mutableStateOf(diagPrefs.getString("last_crash", null)) }
 
     // First-open single permission check: ONLY ask RECORD_AUDIO upfront
     var hasMicPermission by remember {
@@ -288,10 +300,12 @@ private fun AliaAppRoot() {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                                     val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                                     if (!alarmMgr.canScheduleExactAlarms()) {
-                                        val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
-                                            data = Uri.parse("package:${context.packageName}")
+                                        runCatching {
+                                            val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                                data = Uri.parse("package:${context.packageName}")
+                                            }
+                                            context.startActivity(intent)
                                         }
-                                        context.startActivity(intent)
                                         return@Button
                                     }
                                 }
@@ -305,6 +319,34 @@ private fun AliaAppRoot() {
                             pendingAlarmCommand = null
                             AliaServiceState.clearPendingPermission()
                         }) { Text("Not now", color = AliaColors.TextSecondary) }
+                    }
+                )
+            }
+
+            if (!lastCrashMessage.isNullOrBlank()) {
+                AlertDialog(
+                    onDismissRequest = {
+                        lastCrashMessage = null
+                        diagPrefs.edit().remove("last_crash").apply()
+                    },
+                    containerColor = AliaColors.SurfaceCard,
+                    titleContentColor = AliaColors.TextPrimary,
+                    textContentColor = AliaColors.TextSecondary,
+                    title = { Text("Previous Crash Details") },
+                    text = {
+                        Text(
+                            text = lastCrashMessage ?: "",
+                            fontSize = 11.sp
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                lastCrashMessage = null
+                                diagPrefs.edit().remove("last_crash").apply()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+                        ) { Text("Dismiss") }
                     }
                 )
             }

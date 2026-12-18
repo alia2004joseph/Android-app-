@@ -43,10 +43,14 @@ fun BatterySetupScreen(context: Context) {
             completed = step1Done,
             buttonLabel = "Open Battery Optimization",
             onActionClick = {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:${context.packageName}")
+                runCatching {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:${context.packageName}")
+                    }
+                    context.startActivity(intent)
+                }.onFailure {
+                    openAppDetailsSettings(context)
                 }
-                context.startActivity(intent)
                 step1Done = true
             }
         )
@@ -78,10 +82,12 @@ fun BatterySetupScreen(context: Context) {
 }
 
 private fun openAppDetailsSettings(context: Context) {
-    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-        data = Uri.parse("package:${context.packageName}")
+    runCatching {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:${context.packageName}")
+        }
+        context.startActivity(intent)
     }
-    context.startActivity(intent)
 }
 
 @Composable

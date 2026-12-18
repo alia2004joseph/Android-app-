@@ -36,57 +36,63 @@ class WakeWordEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keywordSpotter: KeywordSpotter? = null
     private var listenJob: Job? = null
+    private val isRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile
     private var audioRecord: AudioRecord? = null
 
     fun start() {
+        if (!isRunning.compareAndSet(false, true)) return
         if (listenJob?.isActive == true) return
 
         val hasMic = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMic) return
-
-        val spotter = ensureSpotterInitialized() ?: return
-
-        val sampleRate = 16000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) {
-            Log.w(TAG, "AudioRecord buffer unavailable on this device.")
+        if (!hasMic) {
+            isRunning.set(false)
             return
         }
-
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Mic permission missing: ${e.message}")
-            return
-        }
-
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            Log.w(TAG, "AudioRecord failed to initialize; Test Alia remains active.")
-            return
-        }
-
-        audioRecord = recorder
-        recorder.startRecording()
 
         listenJob = scope.launch {
+            var recorder: AudioRecord? = null
             var stream: OnlineStream? = null
             try {
+                val spotter = ensureSpotterInitialized() ?: return@launch
+
+                val sampleRate = 16000
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuf <= 0) {
+                    Log.w(TAG, "AudioRecord buffer unavailable on this device.")
+                    return@launch
+                }
+
+                recorder = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 2
+                    )
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "Mic permission missing: ${e.message}")
+                    return@launch
+                }
+
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    recorder.release()
+                    Log.w(TAG, "AudioRecord failed to initialize; Test Alia remains active.")
+                    return@launch
+                }
+
+                audioRecord = recorder
+                recorder.startRecording()
+
                 stream = spotter.createStream()
                 val chunkSamples = (sampleRate * 0.1).toInt() // 100ms low-CPU chunks
                 val shortBuffer = ShortArray(chunkSamples)
@@ -111,15 +117,17 @@ class WakeWordEngine(
             } catch (e: Exception) {
                 Log.w(TAG, "Wake-word loop stopped: ${e.message}")
             } finally {
+                isRunning.set(false)
                 runCatching { stream?.release() }
-                runCatching { recorder.stop() }
-                runCatching { recorder.release() }
+                runCatching { recorder?.stop() }
+                runCatching { recorder?.release() }
                 if (audioRecord === recorder) audioRecord = null
             }
         }
     }
 
     fun stop() {
+        isRunning.set(false)
         listenJob?.cancel()
         listenJob = null
         runCatching { audioRecord?.stop() }

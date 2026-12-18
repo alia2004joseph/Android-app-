@@ -32,7 +32,7 @@ jobs:
           rm -rf kws-model.tar.bz2 app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/test_wavs
 
           python3 -m pip install --quiet sentencepiece
-          python3 -c "import sentencepiece as spm; sp=spm.SentencePieceProcessor(model_file='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/bpe.model'); toks=' '.join(sp.encode('HEY ALIA', out_type=str)); open('app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/keywords.txt','w').write(f'{toks} :1.5 #0.25 @HEY ALIA\n')"
+          python3 -c "import sentencepiece as spm; model_dir='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'; sp=spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model'); sym={l.split()[0] for l in open(f'{model_dir}/tokens.txt', encoding='utf-8') if l.strip()}; pieces=sp.encode('HEY ALIA', out_type=str); missing=[p for p in pieces if p not in sym]; assert not missing, f'Missing BPE tokens: {missing}'; line=' '.join(pieces)+' :1.5 #0.25 @HEY_ALIA\n'; open(f'{model_dir}/keywords.txt','w',encoding='utf-8').write(line); print('keywords.txt ->', line.strip())"
 
           curl -fsSL -o vosk-model.zip "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
           unzip -q vosk-model.zip -d vosk-tmp

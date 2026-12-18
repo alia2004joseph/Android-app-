@@ -89,7 +89,9 @@ class AliaListeningService : Service() {
         createNotificationChannel()
         wakeWordEngine = WakeWordEngine(
             context = applicationContext,
-            onWakeWordTriggered = { onWakeWordDetected() }
+            onWakeWordTriggered = {
+                serviceScope.launch { onWakeWordDetected() }
+            }
         )
         voskRecognizer = VoskCommandRecognizer(applicationContext)
     }
@@ -110,7 +112,10 @@ class AliaListeningService : Service() {
             }
 
             ACTION_TEST_WAKE_WORD -> {
-                ensureForegroundStarted()
+                if (!ensureForegroundStarted()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 onWakeWordDetected()
                 return START_STICKY
             }
@@ -128,22 +133,30 @@ class AliaListeningService : Service() {
             return START_NOT_STICKY
         }
 
-        ensureForegroundStarted()
+        if (!ensureForegroundStarted()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         startWakeWordLoop()
         return START_STICKY
     }
 
-    private fun ensureForegroundStarted() {
+    private fun ensureForegroundStarted(): Boolean {
         val notification = buildNotification("Alia is listening... Tap to open")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrElse {
+            false
         }
     }
 
@@ -283,15 +296,19 @@ class AliaListeningService : Service() {
         private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
 
         fun start(context: Context) {
-            val intent = Intent(context, AliaListeningService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java)
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun triggerTestWakeWord(context: Context) {
-            val intent = Intent(context, AliaListeningService::class.java).apply {
-                action = ACTION_TEST_WAKE_WORD
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_TEST_WAKE_WORD
+                }
+                ContextCompat.startForegroundService(context, intent)
             }
-            ContextCompat.startForegroundService(context, intent)
         }
     }
 }

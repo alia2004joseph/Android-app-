@@ -148,6 +148,16 @@ import com.alia.assistant.ui.BatterySetupScreen
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        val prevHandler = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                getSharedPreferences("alia_diag", Context.MODE_PRIVATE)
+                    .edit()
+                    .putString("last_crash", throwable.stackTraceToString().take(1800))
+                    .commit()
+            }
+            prevHandler?.uncaughtException(thread, throwable)
+        }
         super.onCreate(savedInstanceState)
         setContent {
             AliaTheme {
@@ -168,6 +178,8 @@ private fun AliaAppRoot() {
     // Pending command held while asking just-in-time Contacts/Call or Exact Alarm permission
     var pendingCallCommand by remember { mutableStateOf<String?>(null) }
     var pendingAlarmCommand by remember { mutableStateOf<String?>(null) }
+    val diagPrefs = remember { context.getSharedPreferences("alia_diag", Context.MODE_PRIVATE) }
+    var lastCrashMessage by remember { mutableStateOf(diagPrefs.getString("last_crash", null)) }
 
     // First-open single permission check: ONLY ask RECORD_AUDIO upfront
     var hasMicPermission by remember {
@@ -383,10 +395,12 @@ private fun AliaAppRoot() {
                                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                                     val alarmMgr = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
                                     if (!alarmMgr.canScheduleExactAlarms()) {
-                                        val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
-                                            data = Uri.parse("package:\${context.packageName}")
+                                        runCatching {
+                                            val intent = Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM).apply {
+                                                data = Uri.parse("package:\${context.packageName}")
+                                            }
+                                            context.startActivity(intent)
                                         }
-                                        context.startActivity(intent)
                                         return@Button
                                     }
                                 }
@@ -400,6 +414,34 @@ private fun AliaAppRoot() {
                             pendingAlarmCommand = null
                             AliaServiceState.clearPendingPermission()
                         }) { Text("Not now", color = AliaColors.TextSecondary) }
+                    }
+                )
+            }
+
+            if (!lastCrashMessage.isNullOrBlank()) {
+                AlertDialog(
+                    onDismissRequest = {
+                        lastCrashMessage = null
+                        diagPrefs.edit().remove("last_crash").apply()
+                    },
+                    containerColor = AliaColors.SurfaceCard,
+                    titleContentColor = AliaColors.TextPrimary,
+                    textContentColor = AliaColors.TextSecondary,
+                    title = { Text("Previous Crash Details") },
+                    text = {
+                        Text(
+                            text = lastCrashMessage ?: "",
+                            fontSize = 11.sp
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                lastCrashMessage = null
+                                diagPrefs.edit().remove("last_crash").apply()
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+                        ) { Text("Dismiss") }
                     }
                 )
             }
@@ -860,7 +902,9 @@ class AliaListeningService : Service() {
         createNotificationChannel()
         wakeWordEngine = WakeWordEngine(
             context = applicationContext,
-            onWakeWordTriggered = { onWakeWordDetected() }
+            onWakeWordTriggered = {
+                serviceScope.launch { onWakeWordDetected() }
+            }
         )
         voskRecognizer = VoskCommandRecognizer(applicationContext)
     }
@@ -881,7 +925,10 @@ class AliaListeningService : Service() {
             }
 
             ACTION_TEST_WAKE_WORD -> {
-                ensureForegroundStarted()
+                if (!ensureForegroundStarted()) {
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
                 onWakeWordDetected()
                 return START_STICKY
             }
@@ -899,22 +946,30 @@ class AliaListeningService : Service() {
             return START_NOT_STICKY
         }
 
-        ensureForegroundStarted()
+        if (!ensureForegroundStarted()) {
+            stopSelf()
+            return START_NOT_STICKY
+        }
         startWakeWordLoop()
         return START_STICKY
     }
 
-    private fun ensureForegroundStarted() {
+    private fun ensureForegroundStarted(): Boolean {
         val notification = buildNotification("Alia is listening... Tap to open")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            ServiceCompat.startForeground(
-                this,
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
-            )
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        return runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                ServiceCompat.startForeground(
+                    this,
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            true
+        }.getOrElse {
+            false
         }
     }
 
@@ -1054,15 +1109,19 @@ class AliaListeningService : Service() {
         private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
 
         fun start(context: Context) {
-            val intent = Intent(context, AliaListeningService::class.java)
-            ContextCompat.startForegroundService(context, intent)
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java)
+                ContextCompat.startForegroundService(context, intent)
+            }
         }
 
         fun triggerTestWakeWord(context: Context) {
-            val intent = Intent(context, AliaListeningService::class.java).apply {
-                action = ACTION_TEST_WAKE_WORD
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_TEST_WAKE_WORD
+                }
+                ContextCompat.startForegroundService(context, intent)
             }
-            ContextCompat.startForegroundService(context, intent)
         }
     }
 }
@@ -1113,57 +1172,63 @@ class WakeWordEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keywordSpotter: KeywordSpotter? = null
     private var listenJob: Job? = null
+    private val isRunning = java.util.concurrent.atomic.AtomicBoolean(false)
 
     @Volatile
     private var audioRecord: AudioRecord? = null
 
     fun start() {
+        if (!isRunning.compareAndSet(false, true)) return
         if (listenJob?.isActive == true) return
 
         val hasMic = ContextCompat.checkSelfPermission(
             context,
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
-        if (!hasMic) return
-
-        val spotter = ensureSpotterInitialized() ?: return
-
-        val sampleRate = 16000
-        val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT
-        )
-        if (minBuf <= 0) {
-            Log.w(TAG, "AudioRecord buffer unavailable on this device.")
+        if (!hasMic) {
+            isRunning.set(false)
             return
         }
-
-        val recorder = try {
-            AudioRecord(
-                MediaRecorder.AudioSource.MIC,
-                sampleRate,
-                AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT,
-                minBuf * 2
-            )
-        } catch (e: SecurityException) {
-            Log.w(TAG, "Mic permission missing: \${e.message}")
-            return
-        }
-
-        if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-            recorder.release()
-            Log.w(TAG, "AudioRecord failed to initialize; Test Alia remains active.")
-            return
-        }
-
-        audioRecord = recorder
-        recorder.startRecording()
 
         listenJob = scope.launch {
+            var recorder: AudioRecord? = null
             var stream: OnlineStream? = null
             try {
+                val spotter = ensureSpotterInitialized() ?: return@launch
+
+                val sampleRate = 16000
+                val minBuf = AudioRecord.getMinBufferSize(
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT
+                )
+                if (minBuf <= 0) {
+                    Log.w(TAG, "AudioRecord buffer unavailable on this device.")
+                    return@launch
+                }
+
+                recorder = try {
+                    AudioRecord(
+                        MediaRecorder.AudioSource.MIC,
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT,
+                        minBuf * 2
+                    )
+                } catch (e: SecurityException) {
+                    Log.w(TAG, "Mic permission missing: \${e.message}")
+                    return@launch
+                }
+
+                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
+                    recorder.release()
+                    Log.w(TAG, "AudioRecord failed to initialize; Test Alia remains active.")
+                    return@launch
+                }
+
+                audioRecord = recorder
+                recorder.startRecording()
+
                 stream = spotter.createStream()
                 val chunkSamples = (sampleRate * 0.1).toInt() // 100ms low-CPU chunks
                 val shortBuffer = ShortArray(chunkSamples)
@@ -1188,15 +1253,17 @@ class WakeWordEngine(
             } catch (e: Exception) {
                 Log.w(TAG, "Wake-word loop stopped: \${e.message}")
             } finally {
+                isRunning.set(false)
                 runCatching { stream?.release() }
-                runCatching { recorder.stop() }
-                runCatching { recorder.release() }
+                runCatching { recorder?.stop() }
+                runCatching { recorder?.release() }
                 if (audioRecord === recorder) audioRecord = null
             }
         }
     }
 
     fun stop() {
+        isRunning.set(false)
         listenJob?.cancel()
         listenJob = null
         runCatching { audioRecord?.stop() }
@@ -1614,10 +1681,14 @@ fun BatterySetupScreen(context: Context) {
             completed = step1Done,
             buttonLabel = "Open Battery Optimization",
             onActionClick = {
-                val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                    data = Uri.parse("package:\${context.packageName}")
+                runCatching {
+                    val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:\${context.packageName}")
+                    }
+                    context.startActivity(intent)
+                }.onFailure {
+                    openAppDetailsSettings(context)
                 }
-                context.startActivity(intent)
                 step1Done = true
             }
         )
@@ -1649,10 +1720,12 @@ fun BatterySetupScreen(context: Context) {
 }
 
 private fun openAppDetailsSettings(context: Context) {
-    val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
-        data = Uri.parse("package:\${context.packageName}")
+    runCatching {
+        val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+            data = Uri.parse("package:\${context.packageName}")
+        }
+        context.startActivity(intent)
     }
-    context.startActivity(intent)
 }
 
 @Composable
@@ -1955,7 +2028,7 @@ jobs:
           rm -rf kws-model.tar.bz2 app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/test_wavs
 
           python3 -m pip install --quiet sentencepiece
-          python3 -c "import sentencepiece as spm; sp=spm.SentencePieceProcessor(model_file='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/bpe.model'); toks=' '.join(sp.encode('HEY ALIA', out_type=str)); open('app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/keywords.txt','w').write(f'{toks} :1.5 #0.25 @HEY ALIA\\n')"
+          python3 -c "import sentencepiece as spm; model_dir='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'; sp=spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model'); sym={l.split()[0] for l in open(f'{model_dir}/tokens.txt', encoding='utf-8') if l.strip()}; pieces=sp.encode('HEY ALIA', out_type=str); missing=[p for p in pieces if p not in sym]; assert not missing, f'Missing BPE tokens: {missing}'; line=' '.join(pieces)+' :1.5 #0.25 @HEY_ALIA\\n'; open(f'{model_dir}/keywords.txt','w',encoding='utf-8').write(line); print('keywords.txt ->', line.strip())"
 
           curl -fsSL -o vosk-model.zip "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
           unzip -q vosk-model.zip -d vosk-tmp
