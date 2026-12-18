@@ -508,6 +508,19 @@ private fun AssistantScreen(
                 color = AliaColors.TextSecondary,
                 textAlign = TextAlign.Center
             )
+            if (hasMicPermission && serviceState.wakeEngineStatus.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = serviceState.wakeEngineStatus,
+                    fontSize = 12.sp,
+                    color = if (serviceState.wakeEngineStatus.startsWith("Wake error")) {
+                        Color(0xFFF87171)
+                    } else {
+                        AliaColors.VioletGlow.copy(alpha = 0.85f)
+                    },
+                    textAlign = TextAlign.Center
+                )
+            }
         }
 
         // Swipe-away explanation banner when user dismisses the foreground notification
@@ -544,6 +557,11 @@ private fun AssistantScreen(
         }
 
         // Center big glowing violet microphone button
+        val voiceScale = if (serviceState.phase == ListeningPhase.WAKE_LISTENING) {
+            pulseScale + (serviceState.micLevel * 0.24f)
+        } else {
+            pulseScale
+        }
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier.size(220.dp)
@@ -551,7 +569,7 @@ private fun AssistantScreen(
             Box(
                 modifier = Modifier
                     .size(200.dp)
-                    .scale(pulseScale)
+                    .scale(voiceScale)
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
@@ -937,6 +955,8 @@ object AliaServiceState {
         val commandSecondsLeft: Int = 0,
         val lastHeardText: String = "",
         val lastResponseText: String = "",
+        val wakeEngineStatus: String = "",
+        val micLevel: Float = 0f,
         val pendingPermissionPrompt: PendingPermission? = null
     )
 
@@ -988,6 +1008,12 @@ class AliaListeningService : Service() {
             context = applicationContext,
             onWakeWordTriggered = {
                 serviceScope.launch { onWakeWordDetected() }
+            },
+            onStatusChanged = { status ->
+                AliaServiceState.updateState { it.copy(wakeEngineStatus = status) }
+            },
+            onAudioLevel = { level ->
+                AliaServiceState.updateState { it.copy(micLevel = level) }
             }
         )
         voskRecognizer = VoskCommandRecognizer(applicationContext)
@@ -1267,6 +1293,7 @@ import com.k2fsa.sherpa.onnx.OnlineStream
 import com.k2fsa.sherpa.onnx.getFeatureConfig
 import com.k2fsa.sherpa.onnx.getKeywordsFile
 import com.k2fsa.sherpa.onnx.getKwsModelConfig
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -1284,12 +1311,18 @@ import kotlinx.coroutines.launch
  */
 class WakeWordEngine(
     private val context: Context,
-    private val onWakeWordTriggered: () -> Unit
+    private val onWakeWordTriggered: () -> Unit,
+    private val onStatusChanged: (String) -> Unit = {},
+    private val onAudioLevel: (Float) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keywordSpotter: KeywordSpotter? = null
     private var listenJob: Job? = null
     private val isRunning = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val sessionCounter = java.util.concurrent.atomic.AtomicLong(0L)
+
+    @Volatile
+    private var activeSessionId = 0L
 
     @Volatile
     private var audioRecord: AudioRecord? = null
@@ -1304,8 +1337,13 @@ class WakeWordEngine(
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasMic) {
             isRunning.set(false)
+            onStatusChanged("Wake error: Microphone permission missing")
             return
         }
+
+        val mySession = sessionCounter.incrementAndGet()
+        activeSessionId = mySession
+        onStatusChanged("Loading offline wake model...")
 
         listenJob = scope.launch {
             var recorder: AudioRecord? = null
@@ -1321,29 +1359,15 @@ class WakeWordEngine(
                 )
                 if (minBuf <= 0) {
                     Log.w(TAG, "AudioRecord buffer unavailable on this device.")
+                    onStatusChanged("Wake error: Microphone buffer unavailable")
                     return@launch
                 }
 
-                val rec = try {
-                    AudioRecord(
-                        MediaRecorder.AudioSource.MIC,
-                        sampleRate,
-                        AudioFormat.CHANNEL_IN_MONO,
-                        AudioFormat.ENCODING_PCM_16BIT,
-                        minBuf * 2
-                    )
-                } catch (e: SecurityException) {
-                    Log.w(TAG, "Mic permission missing: \${e.message}")
+                val rec = openAudioRecord(sampleRate, minBuf * 2) ?: run {
+                    onStatusChanged("Wake error: Microphone busy or unavailable")
                     return@launch
                 }
                 recorder = rec
-
-                if (rec.state != AudioRecord.STATE_INITIALIZED) {
-                    rec.release()
-                    Log.w(TAG, "AudioRecord failed to initialize; Test Alia remains active.")
-                    return@launch
-                }
-
                 audioRecord = rec
                 rec.startRecording()
 
@@ -1351,11 +1375,27 @@ class WakeWordEngine(
                 stream = activeStream
                 val chunkSamples = (sampleRate * 0.1).toInt() // 100ms low-CPU chunks
                 val shortBuffer = ShortArray(chunkSamples)
+                var frameCounter = 0
+
+                onStatusChanged("Wake mic active · Listening for \\"Hey Alia\\"")
 
                 while (isActive) {
                     val read = rec.read(shortBuffer, 0, shortBuffer.size)
                     if (read > 0) {
-                        val floatSamples = FloatArray(read) { shortBuffer[it] / 32768.0f }
+                        var sumSq = 0.0
+                        val floatSamples = FloatArray(read) { idx ->
+                            val s = shortBuffer[idx].toDouble()
+                            sumSq += s * s
+                            shortBuffer[idx] / 32768.0f
+                        }
+
+                        frameCounter++
+                        if (frameCounter % 2 == 0) {
+                            val rms = kotlin.math.sqrt(sumSq / read) / 32768.0
+                            val normalized = (rms * 14.0).toFloat().coerceIn(0f, 1f)
+                            onAudioLevel(normalized)
+                        }
+
                         activeStream.acceptWaveform(floatSamples, sampleRate)
 
                         while (spotter.isReady(activeStream)) {
@@ -1363,16 +1403,23 @@ class WakeWordEngine(
                             val detected = spotter.getResult(activeStream).keyword
                             if (detected.isNotBlank()) {
                                 spotter.reset(activeStream)
+                                onAudioLevel(0f)
                                 onWakeWordTriggered()
                                 return@launch
                             }
                         }
                     }
                 }
+            } catch (e: CancellationException) {
+                throw e
             } catch (e: Exception) {
                 Log.w(TAG, "Wake-word loop stopped: \${e.message}")
+                onStatusChanged("Wake error: \${e.message ?: "Stopped"}")
             } finally {
-                isRunning.set(false)
+                onAudioLevel(0f)
+                if (activeSessionId == mySession) {
+                    isRunning.set(false)
+                }
                 runCatching { stream?.release() }
                 runCatching { recorder?.stop() }
                 runCatching { recorder?.release() }
@@ -1381,10 +1428,43 @@ class WakeWordEngine(
         }
     }
 
+    private fun openAudioRecord(sampleRate: Int, bufferBytes: Int): AudioRecord? {
+        val sources = intArrayOf(
+            MediaRecorder.AudioSource.VOICE_RECOGNITION,
+            MediaRecorder.AudioSource.MIC
+        )
+        for (source in sources) {
+            val candidate = try {
+                AudioRecord(
+                    source,
+                    sampleRate,
+                    AudioFormat.CHANNEL_IN_MONO,
+                    AudioFormat.ENCODING_PCM_16BIT,
+                    bufferBytes
+                )
+            } catch (e: SecurityException) {
+                Log.w(TAG, "Mic permission missing: \${e.message}")
+                return null
+            } catch (e: Exception) {
+                Log.w(TAG, "AudioRecord source \$source failed: \${e.message}")
+                null
+            }
+            if (candidate != null) {
+                if (candidate.state == AudioRecord.STATE_INITIALIZED) {
+                    return candidate
+                }
+                runCatching { candidate.release() }
+            }
+        }
+        return null
+    }
+
     fun stop() {
         isRunning.set(false)
-        listenJob?.cancel()
+        onAudioLevel(0f)
+        val jobToCancel = listenJob
         listenJob = null
+        jobToCancel?.cancel()
         runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
@@ -1406,8 +1486,8 @@ class WakeWordEngine(
                 featConfig = getFeatureConfig(sampleRate = 16000, featureDim = 80),
                 modelConfig = modelConfig,
                 keywordsFile = getKeywordsFile(type = 1),
-                keywordsScore = 1.5f,
-                keywordsThreshold = 0.25f
+                keywordsScore = 2.0f,
+                keywordsThreshold = 0.08f
             )
             KeywordSpotter(assetManager = context.assets, config = config).also {
                 keywordSpotter = it
@@ -1417,6 +1497,7 @@ class WakeWordEngine(
                 TAG,
                 "Sherpa-ONNX KWS assets not loaded (\${error.message}). Tap 'Test Alia' to test."
             )
+            onStatusChanged("Wake error: \${error.message ?: "Offline model failed"}")
             null
         }
     }
@@ -2476,7 +2557,7 @@ jobs:
           rm -rf kws-model.tar.bz2 app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/test_wavs
 
           python3 -m pip install --quiet sentencepiece
-          python3 -c "import sentencepiece as spm; model_dir='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'; sp=spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model'); sym={l.split()[0] for l in open(f'{model_dir}/tokens.txt', encoding='utf-8') if l.strip()}; pieces=sp.encode('HEY ALIA', out_type=str); missing=[p for p in pieces if p not in sym]; assert not missing, f'Missing BPE tokens: {missing}'; line=' '.join(pieces)+' :1.5 #0.25 @HEY_ALIA\\n'; open(f'{model_dir}/keywords.txt','w',encoding='utf-8').write(line); print('keywords.txt ->', line.strip())"
+          python3 -c "import sentencepiece as spm; model_dir='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'; sp=spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model'); sym={l.split()[0] for l in open(f'{model_dir}/tokens.txt', encoding='utf-8') if l.strip()} - {'<blk>','<sos/eos>','<unk>'}; phrases=['HEY ALIA','HEY ALIYAH','HEY AALIYAH','HEY ALEA','HEY ALYA','HEY ELIA','HEY LIA','HEY LEA','HI ALIA','HEY ALINA']; manual=['▁HE Y ▁A L IA','▁HE Y ▁A L I A','▁HE Y ▁A LI Y A','▁HE Y ▁A LE A']; token_seqs=[sp.encode(p, out_type=str) for p in phrases] + [m.split() for m in manual]; valid=[]; seen=set(); [valid.append(' '.join(seq)) or seen.add(' '.join(seq)) for seq in token_seqs if seq and all(t in sym for t in seq) and ' '.join(seq) not in seen]; assert valid, 'No valid Hey Alia keyword lines!'; out='\\n'.join(f'{seq} :2.0 #0.08 @HEY_ALIA' for seq in valid)+'\\n'; open(f'{model_dir}/keywords.txt','w',encoding='utf-8').write(out); print(out)"
 
           curl -fsSL -o vosk-model.zip "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
           unzip -q vosk-model.zip -d vosk-tmp

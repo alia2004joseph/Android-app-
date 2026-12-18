@@ -46,6 +46,8 @@ object AliaServiceState {
         val commandSecondsLeft: Int = 0,
         val lastHeardText: String = "",
         val lastResponseText: String = "",
+        val wakeEngineStatus: String = "",
+        val micLevel: Float = 0f,
         val pendingPermissionPrompt: PendingPermission? = null
     )
 
@@ -97,6 +99,12 @@ class AliaListeningService : Service() {
             context = applicationContext,
             onWakeWordTriggered = {
                 serviceScope.launch { onWakeWordDetected() }
+            },
+            onStatusChanged = { status ->
+                AliaServiceState.updateState { it.copy(wakeEngineStatus = status) }
+            },
+            onAudioLevel = { level ->
+                AliaServiceState.updateState { it.copy(micLevel = level) }
             }
         )
         voskRecognizer = VoskCommandRecognizer(applicationContext)

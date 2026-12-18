@@ -409,6 +409,19 @@ private fun AssistantScreen(
                 color = AliaColors.TextSecondary,
                 textAlign = TextAlign.Center
             )
+            if (hasMicPermission && serviceState.wakeEngineStatus.isNotBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = serviceState.wakeEngineStatus,
+                    fontSize = 12.sp,
+                    color = if (serviceState.wakeEngineStatus.startsWith("Wake error")) {
+                        Color(0xFFF87171)
+                    } else {
+                        AliaColors.VioletGlow.copy(alpha = 0.85f)
+                    },
+                    textAlign = TextAlign.Center
+                )
+            }
         }
 
         // Swipe-away explanation banner when user dismisses the foreground notification
@@ -445,6 +458,11 @@ private fun AssistantScreen(
         }
 
         // Center big glowing violet microphone button
+        val voiceScale = if (serviceState.phase == ListeningPhase.WAKE_LISTENING) {
+            pulseScale + (serviceState.micLevel * 0.24f)
+        } else {
+            pulseScale
+        }
         Box(
             contentAlignment = Alignment.Center,
             modifier = Modifier.size(220.dp)
@@ -452,7 +470,7 @@ private fun AssistantScreen(
             Box(
                 modifier = Modifier
                     .size(200.dp)
-                    .scale(pulseScale)
+                    .scale(voiceScale)
                     .clip(CircleShape)
                     .background(
                         Brush.radialGradient(
