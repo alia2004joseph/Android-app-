@@ -64,14 +64,14 @@ interface AndroidPhoneSimulatorProps {
 }
 
 const QUICK_PHRASES = [
-  'Turn on flashlight',
-  'Turn off flashlight',
-  'What time is it',
+  'Lights on',
+  'Lights off',
+  'Battery level',
+  'Set timer for 5 minutes',
+  'Volume up',
+  'What day is today',
   'Call Mom',
   'Open WhatsApp',
-  'Open YouTube',
-  'Open Camera',
-  'Set alarm for 6:30 AM',
 ];
 
 export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
@@ -237,7 +237,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                     className="flex min-h-[44px] w-full items-center justify-center gap-2 rounded-xl bg-violet-600 px-4 py-2.5 text-sm font-semibold text-white transition-colors hover:bg-violet-500"
                   >
                     <Mic className="h-4 w-4" />
-                    Say &ldquo;Hey Alia&rdquo; While Screen Off
+                    Say &ldquo;Alia&rdquo; or &ldquo;Hey Alia&rdquo; While Screen Off
                   </button>
                 )}
 
@@ -275,7 +275,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                             : isCommandWindow
                               ? `10s command window active · ${secondsLeft}.0s left`
                               : isWakeListening
-                                ? 'Say "Hey Alia" · 100% offline'
+                                ? 'Say "Alia" or "Hey Alia" · 100% offline'
                                 : 'Standby · Tap Test Alia'}
                       </p>
                     </div>
@@ -352,7 +352,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           )}
                         </div>
                         <p className="mt-1 text-base font-semibold text-[#F3F0FF]">
-                          {lastHeard || 'Waiting for "Hey Alia"...'}
+                          {lastHeard || 'Waiting for "Alia" or "Hey Alia"...'}
                         </p>
                         {lastResponse && (
                           <div className="mt-2 flex items-start gap-2 border-t border-[#261D40] pt-2 text-xs text-violet-300">

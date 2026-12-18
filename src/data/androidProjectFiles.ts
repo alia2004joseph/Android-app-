@@ -45,7 +45,7 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
     <!-- Opened by Step 1 of Battery Setup screen (Unrestricted / Don't optimize) -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
-    <!-- Android 11+ (API 30) package visibility for launching WhatsApp, YouTube, Camera, and Clock -->
+    <!-- Android 11+ (API 30) package visibility for launching everyday offline apps & shortcuts -->
     <queries>
         <package android:name="com.whatsapp" />
         <package android:name="com.whatsapp.w4b" />
@@ -55,6 +55,31 @@ export const ANDROID_PROJECT_FILES: AndroidProjectFile[] = [
         </intent>
         <intent>
             <action android:name="android.intent.action.SET_ALARM" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SET_TIMER" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.SHOW_ALARMS" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.DIAL" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.APP_MESSAGING" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.APP_CALCULATOR" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.APP_GALLERY" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.APP_MUSIC" />
         </intent>
     </queries>
 
@@ -501,7 +526,7 @@ private fun AssistantScreen(
                     serviceState.phase == ListeningPhase.COMMAND_WINDOW ->
                         "Listening for command... (\${serviceState.commandSecondsLeft}s)"
                     serviceState.isServiceRunning ->
-                        "Say \\"Hey Alia\\" · 100% offline"
+                        "Say \\"Alia\\" or \\"Hey Alia\\" · 100% offline"
                     else -> "Standby · Tap Test Alia or Start Service"
                 },
                 fontSize = 14.sp,
@@ -624,7 +649,7 @@ private fun AssistantScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = serviceState.lastHeardText.ifBlank { "Waiting for \\"Hey Alia\\"..." },
+                    text = serviceState.lastHeardText.ifBlank { "Waiting for \\"Alia\\" or \\"Hey Alia\\"..." },
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AliaColors.TextPrimary
@@ -719,14 +744,17 @@ private fun FirstOpenMicPermissionDialog(onAllowClick: () -> Unit) {
 private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
     val commands = remember {
         listOf(
-            "Turn on flashlight" to "Toggles rear camera torch offline",
-            "Turn off flashlight" to "Turns off torch immediately",
+            "Lights on" to "Also works with light on, torch on, or flashlight on",
+            "Lights off" to "Also works with light off, kill the light, or torch off",
             "What time is it" to "Speaks local phone time offline",
-            "Call Mom" to "Searches contacts & asks Call permission on first use",
-            "Open WhatsApp" to "Launches WhatsApp locally",
-            "Open YouTube" to "Launches YouTube locally",
-            "Open Camera" to "Opens the device camera app",
-            "Set alarm for 6:30 AM" to "Sets alarm & asks Exact Alarm permission on first use"
+            "What day is today" to "Speaks today's day and date offline",
+            "Battery level" to "Reads exact battery percentage & charging status",
+            "Set timer for 5 minutes" to "Starts an offline countdown timer in Clock",
+            "Volume up" to "Also works with louder, volume down, mute, or unmute",
+            "What is 25 plus 17" to "Solves quick everyday math offline",
+            "Call Mom" to "Also accepts phone, dial, or ring + contact name",
+            "Open WhatsApp" to "Also opens YouTube, Camera, Messages, Calculator, Settings, Wi-Fi",
+            "Set alarm for 6:30 AM" to "Also understands wake me up at 7 or spoken times"
         )
     }
 
@@ -745,7 +773,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \\"Hey Alia\\", wait for the chime & glow, then speak within 10 seconds.",
+                text = "Say \\"Alia\\" or \\"Hey Alia\\", wait for the chime & glow, then speak naturally within 10 seconds.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -1377,7 +1405,7 @@ class WakeWordEngine(
                 val shortBuffer = ShortArray(chunkSamples)
                 var frameCounter = 0
 
-                onStatusChanged("Wake mic active · Listening for \\"Hey Alia\\"")
+                onStatusChanged("Wake mic active · Say \\"Alia\\" or \\"Hey Alia\\"")
 
                 while (isActive) {
                     val read = rec.read(shortBuffer, 0, shortBuffer.size)
@@ -1981,14 +2009,18 @@ import android.Manifest
 import android.app.AlarmManager
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.hardware.camera2.CameraCharacteristics
 import android.hardware.camera2.CameraManager
+import android.media.AudioManager
 import android.net.Uri
+import android.os.BatteryManager
 import android.os.Build
 import android.provider.AlarmClock
 import android.provider.ContactsContract
 import android.provider.MediaStore
+import android.provider.Settings
 import androidx.core.content.ContextCompat
 import com.alia.assistant.service.AliaServiceState
 import java.text.SimpleDateFormat
@@ -1996,47 +2028,191 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * 100% offline intent matcher and device action executor.
- * Uses local string matching only—no cloud LLM, no Google Speech API.
+ * 100% offline intent matcher and everyday device action executor.
+ * Understands natural everyday phrasing (e.g., "lights on", "lights off", "battery",
+ * "set timer for 5 minutes", "volume up", "what is 25 plus 17", "call mom")
+ * with zero cloud APIs or network calls.
  */
 object LocalIntentMatcher {
+
+    @Volatile
+    private var torchEnabledState = false
+
+    private val numberWords = mapOf(
+        "zero" to 0,
+        "one" to 1,
+        "two" to 2,
+        "three" to 3,
+        "four" to 4,
+        "five" to 5,
+        "six" to 6,
+        "seven" to 7,
+        "eight" to 8,
+        "nine" to 9,
+        "ten" to 10,
+        "eleven" to 11,
+        "twelve" to 12,
+        "thirteen" to 13,
+        "fourteen" to 14,
+        "fifteen" to 15,
+        "sixteen" to 16,
+        "seventeen" to 17,
+        "eighteen" to 18,
+        "nineteen" to 19,
+        "twenty" to 20,
+        "thirty" to 30,
+        "forty" to 40,
+        "fifty" to 50,
+        "sixty" to 60,
+        "seventy" to 70,
+        "eighty" to 80,
+        "ninety" to 90
+    )
 
     fun executeCommand(context: Context, rawTranscript: String): String {
         val cleaned = rawTranscript
             .trim()
-            .replace(Regex("^(hey\\\\s+alia|alia)[,\\\\s]*", RegexOption.IGNORE_CASE), "")
+            .replace(Regex("^(hey\\\\s+alia|hi\\\\s+alia|ok\\\\s+alia|alia)[,\\\\s]*", RegexOption.IGNORE_CASE), "")
             .trim()
         val lower = cleaned.lowercase(Locale.getDefault())
 
-        return when {
-            lower.contains("turn on") && (lower.contains("flashlight") || lower.contains("torch")) -> {
-                toggleFlashlight(context, true)
-            }
-
-            lower.contains("turn off") && (lower.contains("flashlight") || lower.contains("torch")) -> {
-                toggleFlashlight(context, false)
-            }
-
-            lower.contains("what time") || lower == "time" || lower.contains("current time") -> {
-                val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
-                "It is \$formatted"
-            }
-
-            lower.startsWith("call ") -> {
-                val contactQuery = cleaned.removeRange(0, 5).trim()
-                handleCallContact(context, rawTranscript, contactQuery)
-            }
-
-            lower.contains("open whatsapp") -> launchPackage(context, "com.whatsapp", "WhatsApp")
-
-            lower.contains("open youtube") -> launchPackage(context, "com.google.android.youtube", "YouTube")
-
-            lower.contains("open camera") -> openCamera(context)
-
-            lower.contains("alarm") -> handleSetAlarm(context, rawTranscript, lower)
-
-            else -> "Heard \\"\$cleaned\\" — try \\"Turn on flashlight\\", \\"What time is it\\", or \\"Call Mom\\"."
+        if (lower.isBlank()) {
+            return "Yes, I am listening."
         }
+
+        // 1. Lights / Flashlight / Torch (supports "lights on", "lights off", "turn on the light", "dark here")
+        val mentionsLight = Regex("""\\b(light|lights|flashlight|torch|lamp)\\b""").containsMatchIn(lower)
+        val wantsOn = Regex("""\\b(turn on|switch on|put on|on|enable|open|need|shine)\\b""").containsMatchIn(lower)
+        val wantsOff = Regex("""\\b(turn off|switch off|put off|shut off|off|disable|kill|close|stop)\\b""").containsMatchIn(lower)
+
+        if ((mentionsLight && wantsOff) || lower.contains("lights off") || lower.contains("light off") || lower.contains("torch off")) {
+            return toggleFlashlight(context, false)
+        }
+        if ((mentionsLight && wantsOn) || lower.contains("lights on") || lower.contains("light on") || lower.contains("torch on") || lower.contains("dark here") || lower.contains("dark in here") || lower.contains("can't see")) {
+            return toggleFlashlight(context, true)
+        }
+        if (lower == "flashlight" || lower == "torch" || lower == "light" || lower == "lights") {
+            return toggleFlashlight(context, !torchEnabledState)
+        }
+
+        // 2. Time & Date
+        if (lower.contains("what time") || lower == "time" || lower.contains("current time") || lower.contains("tell me the time") || lower.contains("what's the time")) {
+            val formatted = SimpleDateFormat("h:mm a", Locale.getDefault()).format(Date())
+            return "It is \$formatted"
+        }
+        if (lower.contains("what day") || lower.contains("today's date") || lower.contains("what is the date") || lower.contains("what date") || lower == "date" || lower == "today") {
+            val formatted = SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(Date())
+            return "Today is \$formatted"
+        }
+
+        // 3. Battery status (offline)
+        if (lower.contains("battery") || lower.contains("charge left") || lower.contains("power left") || lower.contains("charging")) {
+            return readBatteryStatus(context)
+        }
+
+        // 4. Volume & Mute controls
+        if (lower.contains("unmute") || lower.contains("sound on")) {
+            return adjustMediaVolume(context, AudioManager.ADJUST_UNMUTE, "Media volume unmuted")
+        }
+        if (lower.contains("mute") || lower.contains("silent") || lower.contains("quiet mode")) {
+            return adjustMediaVolume(context, AudioManager.ADJUST_MUTE, "Media volume muted")
+        }
+        if (lower.contains("volume up") || lower.contains("louder") || lower.contains("increase volume") || lower.contains("turn up") || lower.contains("raise volume")) {
+            return adjustMediaVolume(context, AudioManager.ADJUST_RAISE, "Volume turned up")
+        }
+        if (lower.contains("volume down") || lower.contains("quieter") || lower.contains("softer") || lower.contains("decrease volume") || lower.contains("lower volume") || lower.contains("turn down")) {
+            return adjustMediaVolume(context, AudioManager.ADJUST_LOWER, "Volume turned down")
+        }
+
+        // 5. Timers
+        if (lower.contains("timer") || lower.contains("countdown") || lower.contains("remind me in")) {
+            return handleSetTimer(context, lower)
+        }
+
+        // 6. Phone calls
+        if (Regex("""^(please\\s+)?(call|dial|phone|ring)\\s+""").containsMatchIn(lower)) {
+            val contactQuery = cleaned
+                .replace(Regex("^(please\\\\s+)?(call|dial|phone|ring)\\\\s+(my\\\\s+|the\\\\s+)?", RegexOption.IGNORE_CASE), "")
+                .trim()
+            return handleCallContact(context, rawTranscript, contactQuery)
+        }
+
+        // 7. Alarms
+        if (lower.contains("alarm") || lower.contains("wake me")) {
+            return handleSetAlarm(context, rawTranscript, lower)
+        }
+
+        // 8. Apps & Quick System Shortcuts
+        if (lower.contains("whatsapp")) return launchPackage(context, "com.whatsapp", "WhatsApp")
+        if (lower.contains("youtube")) return launchPackage(context, "com.google.android.youtube", "YouTube")
+        if (lower.contains("camera") || lower.contains("take a photo") || lower.contains("selfie")) return openCamera(context)
+        if (lower.contains("message") || lower.contains("sms") || lower.contains("texts")) {
+            return launchCategory(context, Intent.CATEGORY_APP_MESSAGING, "Messages")
+        }
+        if (lower.contains("calculator")) {
+            return launchCategory(context, Intent.CATEGORY_APP_CALCULATOR, "Calculator")
+        }
+        if (lower.contains("gallery") || lower.contains("photos")) {
+            return launchCategory(context, Intent.CATEGORY_APP_GALLERY, "Gallery")
+        }
+        if (lower.contains("music")) {
+            return launchCategory(context, Intent.CATEGORY_APP_MUSIC, "Music")
+        }
+        if (lower.contains("wifi") || lower.contains("wi-fi")) {
+            return launchAction(context, Settings.ACTION_WIFI_SETTINGS, "Wi-Fi Settings")
+        }
+        if (lower.contains("bluetooth")) {
+            return launchAction(context, Settings.ACTION_BLUETOOTH_SETTINGS, "Bluetooth Settings")
+        }
+        if (lower.contains("settings")) {
+            return launchAction(context, Settings.ACTION_SETTINGS, "Settings")
+        }
+        if (lower.contains("clock")) {
+            return launchAction(context, AlarmClock.ACTION_SHOW_ALARMS, "Clock")
+        }
+        if (lower == "phone" || lower.contains("open phone") || lower.contains("dialer")) {
+            return launchAction(context, Intent.ACTION_DIAL, "Phone")
+        }
+
+        // 9. Quick offline math
+        trySolveOfflineMath(lower)?.let { return it }
+
+        // 10. Friendly everyday conversational replies
+        if (Regex("""^(hi|hello|hey|good morning|good afternoon|good evening)\\b""").containsMatchIn(lower)) {
+            return "Hi! Try \\"Lights on\\", \\"Battery level\\", \\"Set timer for 5 minutes\\", or \\"Call Mom\\"."
+        }
+        if (lower.contains("how are you")) return "Running 100% offline and ready to help."
+        if (lower.contains("thank")) return "You're welcome!"
+        if (lower.contains("who are you") || lower.contains("what can you do") || lower == "help") {
+            return "I am Alia. Ask for lights on or off, time, date, battery, timers, alarms, volume, math, calls, or apps."
+        }
+
+        return "Heard \\"\$cleaned\\" — try \\"Lights on\\", \\"Battery level\\", \\"Set timer for 5 minutes\\", or \\"Call Mom\\"."
+    }
+
+    private fun normalizeSpokenNumbers(input: String): String {
+        val tokens = input.lowercase(Locale.getDefault()).split(Regex("\\\\s+"))
+        val out = mutableListOf<String>()
+        var i = 0
+        while (i < tokens.size) {
+            val t = tokens[i]
+            val num = numberWords[t]
+            if (num != null) {
+                var value = num
+                if (value >= 20 && i + 1 < tokens.size) {
+                    val next = numberWords[tokens[i + 1]]
+                    if (next != null && next in 1..9) {
+                        value += next
+                        i++
+                    }
+                }
+                out.add(value.toString())
+            } else {
+                out.add(t)
+            }
+            i++
+        }
+        return out.joinToString(" ")
     }
 
     private fun toggleFlashlight(context: Context, enable: Boolean): String {
@@ -2049,10 +2225,96 @@ object LocalIntentMatcher {
             } ?: cameraManager.cameraIdList.first()
 
             cameraManager.setTorchMode(backCameraId, enable)
-            if (enable) "Flashlight turned on" else "Flashlight turned off"
+            torchEnabledState = enable
+            if (enable) "Lights turned on" else "Lights turned off"
         }.getOrElse {
             "Flashlight unavailable on this device"
         }
+    }
+
+    private fun readBatteryStatus(context: Context): String {
+        return runCatching {
+            val bm = context.getSystemService(Context.BATTERY_SERVICE) as BatteryManager
+            val pct = bm.getIntProperty(BatteryManager.BATTERY_PROPERTY_CAPACITY)
+            val intent = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
+            val status = intent?.getIntExtra(BatteryManager.EXTRA_STATUS, -1) ?: -1
+            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+                status == BatteryManager.BATTERY_STATUS_FULL
+            if (pct in 0..100) {
+                if (charging) "Battery is at \$pct percent and charging" else "Battery is at \$pct percent"
+            } else {
+                "Battery level unavailable"
+            }
+        }.getOrElse { "Battery level unavailable" }
+    }
+
+    private fun adjustMediaVolume(context: Context, direction: Int, reply: String): String {
+        return runCatching {
+            val audio = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            audio.adjustStreamVolume(AudioManager.STREAM_MUSIC, direction, AudioManager.FLAG_SHOW_UI)
+            reply
+        }.getOrElse { "Unable to adjust volume" }
+    }
+
+    private fun handleSetTimer(context: Context, lower: String): String {
+        val withDigits = normalizeSpokenNumbers(lower)
+        val match = Regex("""(\\d+)\\s*(hour|hours|hr|hrs|minute|minutes|min|mins|second|seconds|sec|secs)""", RegexOption.IGNORE_CASE)
+            .find(withDigits)
+
+        val (seconds, label) = if (match != null) {
+            val qty = (match.groupValues[1].toIntOrNull() ?: 1).coerceAtLeast(1)
+            val unit = match.groupValues[2].lowercase(Locale.getDefault())
+            when {
+                unit.startsWith("hour") || unit.startsWith("hr") -> qty * 3600 to "\$qty hour\${if (qty > 1) "s" else ""}"
+                unit.startsWith("min") -> qty * 60 to "\$qty minute\${if (qty > 1) "s" else ""}"
+                else -> qty to "\$qty second\${if (qty > 1) "s" else ""}"
+            }
+        } else if (lower.contains("half a minute")) {
+            30 to "30 seconds"
+        } else {
+            60 to "1 minute"
+        }
+
+        val timerIntent = Intent(AlarmClock.ACTION_SET_TIMER).apply {
+            putExtra(AlarmClock.EXTRA_LENGTH, seconds)
+            putExtra(AlarmClock.EXTRA_MESSAGE, "Alia Timer")
+            putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(timerIntent)
+            "Timer started for \$label"
+        }.getOrElse {
+            "Clock app unavailable for timer"
+        }
+    }
+
+    private fun trySolveOfflineMath(lower: String): String? {
+        val expr = normalizeSpokenNumbers(lower)
+            .replace(Regex("\\\\b(plus|add)\\\\b"), "+")
+            .replace(Regex("\\\\b(minus|subtract)\\\\b"), "-")
+            .replace(Regex("\\\\b(times|multiplied by|x)\\\\b"), "*")
+            .replace(Regex("\\\\b(divided by|over)\\\\b"), "/")
+
+        val match = Regex("""(-?\\d+(?:\\.\\d+)?)\\s*([+\\-*/])\\s*(-?\\d+(?:\\.\\d+)?)""").find(expr) ?: return null
+        val a = match.groupValues[1].toDoubleOrNull() ?: return null
+        val op = match.groupValues[2]
+        val b = match.groupValues[3].toDoubleOrNull() ?: return null
+
+        val result = when (op) {
+            "+" -> a + b
+            "-" -> a - b
+            "*" -> a * b
+            "/" -> if (b == 0.0) return "Cannot divide by zero" else a / b
+            else -> return null
+        }
+
+        val formatted = if (result % 1.0 == 0.0) {
+            result.toLong().toString()
+        } else {
+            String.format(Locale.US, "%.2f", result).trimEnd('0').trimEnd('.')
+        }
+        return "The answer is \$formatted"
     }
 
     private fun handleCallContact(context: Context, original: String, nameQuery: String): String {
@@ -2109,6 +2371,30 @@ object LocalIntentMatcher {
         return "Opening \$label"
     }
 
+    private fun launchCategory(context: Context, category: String, label: String): String {
+        val intent = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, category).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            "Opening \$label"
+        }.getOrElse {
+            "\$label app not found"
+        }
+    }
+
+    private fun launchAction(context: Context, action: String, label: String): String {
+        val intent = Intent(action).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(intent)
+            "Opening \$label"
+        }.getOrElse {
+            "\$label unavailable"
+        }
+    }
+
     private fun openCamera(context: Context): String {
         val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
             addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
@@ -2130,11 +2416,16 @@ object LocalIntentMatcher {
             }
         }
 
-        val regex = Regex("""(\\d{1,2})(?::(\\d{2}))?\\s*(am|pm)?""", RegexOption.IGNORE_CASE)
-        val match = regex.find(lower)
+        val withDigits = normalizeSpokenNumbers(lower)
+        val match = Regex("""(\\d{1,2}):(\\d{2})\\s*(am|pm)?""", RegexOption.IGNORE_CASE).find(withDigits)
+            ?: Regex("""(\\d{1,2})\\s+(\\d{2})\\s*(am|pm)?""", RegexOption.IGNORE_CASE).find(withDigits)
+            ?: Regex("""(\\d{1,2})\\s*(am|pm)?""", RegexOption.IGNORE_CASE).find(withDigits)
+
         var hour = match?.groupValues?.getOrNull(1)?.toIntOrNull() ?: 7
-        val minute = match?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0
-        val meridiem = match?.groupValues?.getOrNull(3)?.lowercase() ?: ""
+        val hasMin = (match?.groupValues?.size ?: 0) >= 4 && match?.groupValues?.getOrNull(2)?.all { it.isDigit() } == true
+        val minute = if (hasMin) (match?.groupValues?.getOrNull(2)?.toIntOrNull() ?: 0) else 0
+        val meridiemRaw = if (hasMin) match?.groupValues?.getOrNull(3) else match?.groupValues?.getOrNull(2)
+        val meridiem = meridiemRaw?.lowercase(Locale.getDefault()) ?: ""
 
         if (meridiem == "pm" && hour < 12) hour += 12
         if (meridiem == "am" && hour == 12) hour = 0
@@ -2557,7 +2848,7 @@ jobs:
           rm -rf kws-model.tar.bz2 app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/test_wavs
 
           python3 -m pip install --quiet sentencepiece
-          python3 -c "import sentencepiece as spm; model_dir='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'; sp=spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model'); sym={l.split()[0] for l in open(f'{model_dir}/tokens.txt', encoding='utf-8') if l.strip()} - {'<blk>','<sos/eos>','<unk>'}; phrases=['HEY ALIA','HEY ALIYAH','HEY AALIYAH','HEY ALEA','HEY ALYA','HEY ELIA','HEY LIA','HEY LEA','HI ALIA','HEY ALINA']; manual=['▁HE Y ▁A L IA','▁HE Y ▁A L I A','▁HE Y ▁A LI Y A','▁HE Y ▁A LE A']; token_seqs=[sp.encode(p, out_type=str) for p in phrases] + [m.split() for m in manual]; valid=[]; seen=set(); [valid.append(' '.join(seq)) or seen.add(' '.join(seq)) for seq in token_seqs if seq and all(t in sym for t in seq) and ' '.join(seq) not in seen]; assert valid, 'No valid Hey Alia keyword lines!'; out='\\n'.join(f'{seq} :2.0 #0.08 @HEY_ALIA' for seq in valid)+'\\n'; open(f'{model_dir}/keywords.txt','w',encoding='utf-8').write(out); print(out)"
+          python3 -c "import sentencepiece as spm; model_dir='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'; sp=spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model'); sym={l.split()[0] for l in open(f'{model_dir}/tokens.txt', encoding='utf-8') if l.strip()} - {'<blk>','<sos/eos>','<unk>'}; hey_phrases=['HEY ALIA','HEY ALIYAH','HEY AALIYAH','HEY ALEA','HEY ALYA','HEY ELIA','HEY LIA','HEY LEA','HI ALIA','OK ALIA','HEY ALINA']; hey_manual=['▁HE Y ▁A L IA','▁HE Y ▁A L I A','▁HE Y ▁A LI Y A','▁HE Y ▁A LE A']; solo_phrases=['ALIA','ALIYAH','AALIYAH','ALEA','ALYA','ELIA']; solo_manual=['▁A L IA','▁A L I A','▁A LI Y A','▁A LE A']; lines=[]; seen=set(); [lines.append(' '.join(seq)+' :2.0 #0.08 @HEY_ALIA') or seen.add((' '.join(seq), '@HEY_ALIA')) for seq in ([sp.encode(p, out_type=str) for p in hey_phrases]+[m.split() for m in hey_manual]) if seq and all(t in sym for t in seq) and (' '.join(seq), '@HEY_ALIA') not in seen]; [lines.append(' '.join(seq)+' :1.8 #0.12 @ALIA') or seen.add((' '.join(seq), '@ALIA')) for seq in ([sp.encode(p, out_type=str) for p in solo_phrases]+[m.split() for m in solo_manual]) if seq and all(t in sym for t in seq) and (' '.join(seq), '@ALIA') not in seen]; assert lines, 'No valid Alia keyword lines!'; out='\\n'.join(lines)+'\\n'; open(f'{model_dir}/keywords.txt','w',encoding='utf-8').write(out); print(out)"
 
           curl -fsSL -o vosk-model.zip "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
           unzip -q vosk-model.zip -d vosk-tmp

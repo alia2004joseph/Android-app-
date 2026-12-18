@@ -402,7 +402,7 @@ private fun AssistantScreen(
                     serviceState.phase == ListeningPhase.COMMAND_WINDOW ->
                         "Listening for command... (${serviceState.commandSecondsLeft}s)"
                     serviceState.isServiceRunning ->
-                        "Say \"Hey Alia\" · 100% offline"
+                        "Say \"Alia\" or \"Hey Alia\" · 100% offline"
                     else -> "Standby · Tap Test Alia or Start Service"
                 },
                 fontSize = 14.sp,
@@ -525,7 +525,7 @@ private fun AssistantScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = serviceState.lastHeardText.ifBlank { "Waiting for \"Hey Alia\"..." },
+                    text = serviceState.lastHeardText.ifBlank { "Waiting for \"Alia\" or \"Hey Alia\"..." },
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AliaColors.TextPrimary
@@ -620,14 +620,17 @@ private fun FirstOpenMicPermissionDialog(onAllowClick: () -> Unit) {
 private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
     val commands = remember {
         listOf(
-            "Turn on flashlight" to "Toggles rear camera torch offline",
-            "Turn off flashlight" to "Turns off torch immediately",
+            "Lights on" to "Also works with light on, torch on, or flashlight on",
+            "Lights off" to "Also works with light off, kill the light, or torch off",
             "What time is it" to "Speaks local phone time offline",
-            "Call Mom" to "Searches contacts & asks Call permission on first use",
-            "Open WhatsApp" to "Launches WhatsApp locally",
-            "Open YouTube" to "Launches YouTube locally",
-            "Open Camera" to "Opens the device camera app",
-            "Set alarm for 6:30 AM" to "Sets alarm & asks Exact Alarm permission on first use"
+            "What day is today" to "Speaks today's day and date offline",
+            "Battery level" to "Reads exact battery percentage & charging status",
+            "Set timer for 5 minutes" to "Starts an offline countdown timer in Clock",
+            "Volume up" to "Also works with louder, volume down, mute, or unmute",
+            "What is 25 plus 17" to "Solves quick everyday math offline",
+            "Call Mom" to "Also accepts phone, dial, or ring + contact name",
+            "Open WhatsApp" to "Also opens YouTube, Camera, Messages, Calculator, Settings, Wi-Fi",
+            "Set alarm for 6:30 AM" to "Also understands wake me up at 7 or spoken times"
         )
     }
 
@@ -646,7 +649,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \"Hey Alia\", wait for the chime & glow, then speak within 10 seconds.",
+                text = "Say \"Alia\" or \"Hey Alia\", wait for the chime & glow, then speak naturally within 10 seconds.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )

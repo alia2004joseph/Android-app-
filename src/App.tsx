@@ -168,7 +168,7 @@ export default function App() {
     }));
     setNotificationPresent(true);
     setPhase('wake_listening');
-    setLastHeard('Ready for "Hey Alia"');
+    setLastHeard('Ready for "Alia" or "Hey Alia"');
     setLastResponse('AliaListeningService started offline.');
   };
 
@@ -236,11 +236,12 @@ export default function App() {
 
       switch (intent.kind) {
         case 'flashlight': {
-          setFlashlightOn(intent.enabled);
-          const msg = intent.enabled ? 'Flashlight turned on' : 'Flashlight turned off';
+          const nextState = intent.enabled === 'toggle' ? !flashlightOn : intent.enabled;
+          setFlashlightOn(nextState);
+          const msg = nextState ? 'Flashlight turned on' : 'Flashlight turned off';
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, intent.enabled ? 'flashlight_on' : 'flashlight_off');
+          appendLog(phrase, msg, nextState ? 'flashlight_on' : 'flashlight_off');
           break;
         }
 
@@ -253,6 +254,65 @@ export default function App() {
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
           appendLog(phrase, msg, 'time');
+          break;
+        }
+
+        case 'date': {
+          const formattedDate = new Date().toLocaleDateString([], {
+            weekday: 'long',
+            month: 'long',
+            day: 'numeric',
+          });
+          const msg = `Today is ${formattedDate}`;
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'date');
+          break;
+        }
+
+        case 'battery': {
+          const msg = 'Battery is at 88%';
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'battery');
+          break;
+        }
+
+        case 'volume': {
+          const msg =
+            intent.action === 'up'
+              ? 'Volume turned up'
+              : intent.action === 'down'
+                ? 'Volume turned down'
+                : intent.action === 'mute'
+                  ? 'Media volume muted'
+                  : 'Media volume unmuted';
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'volume');
+          break;
+        }
+
+        case 'timer': {
+          const msg = `Timer started for ${intent.label}`;
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'timer');
+          break;
+        }
+
+        case 'math': {
+          const msg = `${intent.expression} equals ${intent.result}`;
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'math');
+          break;
+        }
+
+        case 'greeting': {
+          setLastResponse(intent.reply);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, intent.reply, 'greeting');
           break;
         }
 
@@ -324,7 +384,7 @@ export default function App() {
         }
 
         case 'unknown': {
-          const msg = `No local match for "${intent.rawText}". Try "Turn on flashlight" or "What time is it".`;
+          const msg = `No local match for "${intent.rawText}". Try "Lights on", "Battery level", or "Set timer for 5 minutes".`;
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
           appendLog(phrase, msg, 'unknown');
@@ -332,7 +392,7 @@ export default function App() {
         }
       }
     },
-    [notificationPresent],
+    [flashlightOn, notificationPresent],
   );
 
   const handleSubmitVoicePhrase = (phrase: string) => {
@@ -519,8 +579,8 @@ export default function App() {
               Offline Android Voice Assistant in Kotlin &amp; Jetpack Compose
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-[#A69CC4]">
-              Zero internet permission · Sherpa-ONNX &ldquo;Hey Alia&rdquo; wake-word loop · Chime
-              + Siri-style glow · 10-second Vosk command window.
+              Zero internet permission · Sherpa-ONNX &ldquo;Alia&rdquo; / &ldquo;Hey Alia&rdquo;
+              wake-word loop · Chime + Siri-style glow · 10-second Vosk command window.
             </p>
           </div>
 

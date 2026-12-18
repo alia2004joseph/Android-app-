@@ -98,7 +98,7 @@ class WakeWordEngine(
                 val shortBuffer = ShortArray(chunkSamples)
                 var frameCounter = 0
 
-                onStatusChanged("Wake mic active · Listening for \"Hey Alia\"")
+                onStatusChanged("Wake mic active · Say \"Alia\" or \"Hey Alia\"")
 
                 while (isActive) {
                     val read = rec.read(shortBuffer, 0, shortBuffer.size)
