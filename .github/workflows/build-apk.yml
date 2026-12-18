@@ -46,8 +46,43 @@ jobs:
 
           # Pruned keyword list keeping both Hey Alia and solo Alia while dropping noisy LIA/LEA/ELIA triggers.
           # Per-line #threshold is intentionally omitted so runtime Quiet/Balanced/Noisy calibration in WakeWordEngine controls sensitivity.
-          python3 -m pip install --quiet sentencepiece
-          python3 -c "import sentencepiece as spm; model_dir='app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'; sp=spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model'); sym={l.split()[0] for l in open(f'{model_dir}/tokens.txt', encoding='utf-8') if l.strip()} - {'<blk>','<sos/eos>','<unk>'}; hey_phrases=['HEY ALIA','HEY ALIYAH','HEY AALIYAH','HEY ALEA','HEY ALYA','HI ALIA','OK ALIA','HEY ALINA']; hey_manual=['▁HE Y ▁A L IA','▁HE Y ▁A L I A','▁HE Y ▁A LI Y A','▁HE Y ▁A LE A']; solo_phrases=['ALIA','ALIYAH','AALIYAH','ALEA','ALYA']; solo_manual=['▁A L IA','▁A L I A','▁A LI Y A','▁A LE A']; lines=[]; seen=set(); [lines.append(' '.join(seq)+' :2.0 @HEY_ALIA') or seen.add((' '.join(seq), '@HEY_ALIA')) for seq in ([sp.encode(p, out_type=str) for p in hey_phrases]+[m.split() for m in hey_manual]) if seq and all(t in sym for t in seq) and (' '.join(seq), '@HEY_ALIA') not in seen]; [lines.append(' '.join(seq)+' :1.6 @ALIA') or seen.add((' '.join(seq), '@ALIA')) for seq in ([sp.encode(p, out_type=str) for p in solo_phrases]+[m.split() for m in solo_manual]) if seq and all(t in sym for t in seq) and (' '.join(seq), '@ALIA') not in seen]; assert lines, 'No valid Alia keyword lines!'; out='\n'.join(lines)+'\n'; open(f'{model_dir}/keywords.txt','w',encoding='utf-8').write(out); print(out)"
+          python3 -m venv /tmp/alia-py
+          /tmp/alia-py/bin/pip install --quiet sentencepiece
+          /tmp/alia-py/bin/python - <<'PY'
+          import sentencepiece as spm
+
+          model_dir = 'app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'
+          sp = spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model')
+          with open(f'{model_dir}/tokens.txt', encoding='utf-8') as f:
+              sym = {line.split()[0] for line in f if line.strip()} - {'<blk>', '<sos/eos>', '<unk>'}
+
+          hey_phrases = ['HEY ALIA', 'HEY ALIYAH', 'HEY AALIYAH', 'HEY ALEA', 'HEY ALYA', 'HI ALIA', 'OK ALIA', 'HEY ALINA']
+          hey_manual = ['▁HE Y ▁A L IA', '▁HE Y ▁A L I A', '▁HE Y ▁A LI Y A', '▁HE Y ▁A LE A']
+          solo_phrases = ['ALIA', 'ALIYAH', 'AALIYAH', 'ALEA', 'ALYA']
+          solo_manual = ['▁A L IA', '▁A L I A', '▁A LI Y A', '▁A LE A']
+
+          lines = []
+          seen = set()
+
+          for seq in [sp.encode(p, out_type=str) for p in hey_phrases] + [m.split() for m in hey_manual]:
+              joined = ' '.join(seq)
+              if seq and all(t in sym for t in seq) and (joined, '@HEY_ALIA') not in seen:
+                  seen.add((joined, '@HEY_ALIA'))
+                  lines.append(f'{joined} :2.0 @HEY_ALIA')
+
+          for seq in [sp.encode(p, out_type=str) for p in solo_phrases] + [m.split() for m in solo_manual]:
+              joined = ' '.join(seq)
+              if seq and all(t in sym for t in seq) and (joined, '@ALIA') not in seen:
+                  seen.add((joined, '@ALIA'))
+                  lines.append(f'{joined} :1.6 @ALIA')
+
+          assert lines, 'No valid Alia keyword lines!'
+          out = '\n'.join(lines) + '\n'
+          with open(f'{model_dir}/keywords.txt', 'w', encoding='utf-8') as f:
+              f.write(out)
+          print(out)
+          PY
+          rm -rf /tmp/alia-py
 
           # Default small US English model (see README.md for optional vosk-model-small-en-in-0.4 testing)
           curl -fsSL -o vosk-model.zip "https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip"
@@ -56,6 +91,12 @@ jobs:
           mv vosk-tmp/vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
           echo "alia-vosk-small-en-us-0.15" > app/src/main/assets/model-en-us/uuid
           rm -rf vosk-model.zip vosk-tmp
+
+      - name: Accept Android SDK Licenses
+        run: |
+          if [ -n "${ANDROID_HOME:-}" ] && [ -x "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" ]; then
+            yes | "${ANDROID_HOME}/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
+          fi
 
       - name: Setup Gradle 8.7
         uses: gradle/actions/setup-gradle@v4

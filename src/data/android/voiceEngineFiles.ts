@@ -524,7 +524,8 @@ class WakeWordEngine(
                     }
 
                     val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2 * 6)
-                    val rec = openAudioRecord(sampleRate, bufferBytes) ?: run {
+                    val rec = openAudioRecord(sampleRate, bufferBytes)
+                    if (rec == null) {
                         onMicRecoveryChanged(true)
                         onStatusChanged("Mic busy or paused by another app — retrying...")
                         onTelemetry(
