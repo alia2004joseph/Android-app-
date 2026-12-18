@@ -1324,7 +1324,7 @@ class WakeWordEngine(
                     return@launch
                 }
 
-                recorder = try {
+                val rec = try {
                     AudioRecord(
                         MediaRecorder.AudioSource.MIC,
                         sampleRate,
@@ -1336,31 +1336,33 @@ class WakeWordEngine(
                     Log.w(TAG, "Mic permission missing: \${e.message}")
                     return@launch
                 }
+                recorder = rec
 
-                if (recorder.state != AudioRecord.STATE_INITIALIZED) {
-                    recorder.release()
+                if (rec.state != AudioRecord.STATE_INITIALIZED) {
+                    rec.release()
                     Log.w(TAG, "AudioRecord failed to initialize; Test Alia remains active.")
                     return@launch
                 }
 
-                audioRecord = recorder
-                recorder.startRecording()
+                audioRecord = rec
+                rec.startRecording()
 
-                stream = spotter.createStream()
+                val activeStream = spotter.createStream()
+                stream = activeStream
                 val chunkSamples = (sampleRate * 0.1).toInt() // 100ms low-CPU chunks
                 val shortBuffer = ShortArray(chunkSamples)
 
                 while (isActive) {
-                    val read = recorder.read(shortBuffer, 0, shortBuffer.size)
+                    val read = rec.read(shortBuffer, 0, shortBuffer.size)
                     if (read > 0) {
                         val floatSamples = FloatArray(read) { shortBuffer[it] / 32768.0f }
-                        stream.acceptWaveform(floatSamples, sampleRate)
+                        activeStream.acceptWaveform(floatSamples, sampleRate)
 
-                        while (spotter.isReady(stream)) {
-                            spotter.decode(stream)
-                            val detected = spotter.getResult(stream).keyword
+                        while (spotter.isReady(activeStream)) {
+                            spotter.decode(activeStream)
+                            val detected = spotter.getResult(activeStream).keyword
                             if (detected.isNotBlank()) {
-                                spotter.reset(stream)
+                                spotter.reset(activeStream)
                                 onWakeWordTriggered()
                                 return@launch
                             }
