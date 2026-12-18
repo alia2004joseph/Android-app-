@@ -54,6 +54,8 @@ import com.alia.assistant.service.ListeningPhase
 import com.alia.assistant.ui.AliaColors
 import com.alia.assistant.ui.AliaTheme
 import com.alia.assistant.ui.BatterySetupScreen
+import com.alia.assistant.ui.DiagnosticsScreen
+import com.alia.assistant.voice.AliaSettingsStore
 
 class MainActivity : ComponentActivity() {
 
@@ -77,7 +79,7 @@ class MainActivity : ComponentActivity() {
     }
 }
 
-private enum class AliaTab { ASSISTANT, COMMANDS, SETTINGS }
+private enum class AliaTab { ASSISTANT, COMMANDS, DIAGNOSTICS, SETTINGS }
 
 @Composable
 private fun AliaAppRoot() {
@@ -85,13 +87,11 @@ private fun AliaAppRoot() {
     val serviceState by AliaServiceState.state.collectAsState()
     var activeTab by remember { mutableStateOf(AliaTab.ASSISTANT) }
 
-    // Pending command held while asking just-in-time Contacts/Call or Exact Alarm permission
     var pendingCallCommand by remember { mutableStateOf<String?>(null) }
     var pendingAlarmCommand by remember { mutableStateOf<String?>(null) }
     val diagPrefs = remember { context.getSharedPreferences("alia_diag", Context.MODE_PRIVATE) }
     var lastCrashMessage by remember { mutableStateOf(diagPrefs.getString("last_crash", null)) }
 
-    // First-open single permission check: ONLY ask RECORD_AUDIO upfront
     var hasMicPermission by remember {
         mutableStateOf(
             ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
@@ -99,14 +99,12 @@ private fun AliaAppRoot() {
         )
     }
 
-    // Android 13+ notification permission launcher (requested softly after mic is granted)
     val notificationLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { _ ->
         AliaListeningService.start(context)
     }
 
-    // 1) First-open RECORD_AUDIO launcher
     val micPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -123,7 +121,6 @@ private fun AliaAppRoot() {
         }
     }
 
-    // 2) Progressive Call permission launcher (ONLY when user says "Call Mom", etc.)
     val callPermissionsLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
     ) { results ->
@@ -132,18 +129,28 @@ private fun AliaAppRoot() {
         val queued = pendingCallCommand
         pendingCallCommand = null
         if (allGranted && queued != null) {
-            LocalIntentMatcher.executeCommand(context, queued)
+            val report = LocalIntentMatcher.executeBestMatchDetailed(
+                context,
+                listOf(com.alia.assistant.voice.RecognitionCandidate(queued, null))
+            )
+            AliaServiceState.updateState {
+                it.copy(
+                    lastHeardText = report.heardText,
+                    lastResponseText = report.replyText,
+                    selectedIntentLabel = report.intentLabel,
+                    clarificationPrompt = report.clarificationPrompt,
+                    clarificationOptions = report.clarificationOptions
+                )
+            }
         }
     }
 
-    // Start foreground listening automatically if mic is already granted
     LaunchedEffect(hasMicPermission) {
-        if (hasMicPermission && !serviceState.isServiceRunning && !serviceState.stoppedByNotificationSwipe) {
+        if (hasMicPermission && !serviceState.isServiceRunning && !AliaSettingsStore.wasStoppedByNotificationSwipe(context)) {
             AliaListeningService.start(context)
         }
     }
 
-    // Intercept just-in-time permission requests raised by LocalIntentMatcher
     LaunchedEffect(serviceState.pendingPermissionPrompt) {
         when (val prompt = serviceState.pendingPermissionPrompt) {
             is AliaServiceState.PendingPermission.ContactsAndCall -> {
@@ -186,6 +193,17 @@ private fun AliaAppRoot() {
                     )
                 )
                 NavigationBarItem(
+                    selected = activeTab == AliaTab.DIAGNOSTICS,
+                    onClick = { activeTab = AliaTab.DIAGNOSTICS },
+                    icon = { Icon(Icons.Rounded.Tune, contentDescription = "Voice & Diagnostics") },
+                    label = { Text("Voice") },
+                    colors = NavigationBarItemDefaults.colors(
+                        selectedIconColor = AliaColors.VioletGlow,
+                        selectedTextColor = AliaColors.TextPrimary,
+                        indicatorColor = AliaColors.VioletAccent.copy(alpha = 0.22f)
+                    )
+                )
+                NavigationBarItem(
                     selected = activeTab == AliaTab.SETTINGS,
                     onClick = { activeTab = AliaTab.SETTINGS },
                     icon = { Icon(Icons.Rounded.Settings, contentDescription = "Settings") },
@@ -218,20 +236,41 @@ private fun AliaAppRoot() {
                             AliaListeningService.triggerTestWakeWord(context)
                         }
                     },
-                    onRestartService = { AliaListeningService.start(context) }
+                    onRestartService = { AliaListeningService.start(context) },
+                    onOpenDiagnostics = { activeTab = AliaTab.DIAGNOSTICS },
+                    onSelectClarification = { idx -> AliaListeningService.selectClarificationOption(context, idx) },
+                    onCancelClarification = { AliaListeningService.cancelClarification(context) }
                 )
 
                 AliaTab.COMMANDS -> CommandsListScreen(
                     onRunTestPhrase = { phrase ->
                         activeTab = AliaTab.ASSISTANT
-                        LocalIntentMatcher.executeCommand(context, phrase)
+                        val report = LocalIntentMatcher.executeBestMatchDetailed(
+                            context,
+                            listOf(com.alia.assistant.voice.RecognitionCandidate(phrase, null))
+                        )
+                        AliaServiceState.updateState {
+                            it.copy(
+                                lastHeardText = report.heardText,
+                                lastResponseText = report.replyText,
+                                selectedIntentLabel = report.intentLabel,
+                                clarificationPrompt = report.clarificationPrompt,
+                                clarificationOptions = report.clarificationOptions
+                            )
+                        }
                     }
+                )
+
+                AliaTab.DIAGNOSTICS -> DiagnosticsScreen(
+                    context = context,
+                    serviceState = serviceState,
+                    onSensitivityChanged = { AliaListeningService.reloadSensitivity(context) },
+                    onResetCalibration = { AliaListeningService.resetCalibrationCounters(context) }
                 )
 
                 AliaTab.SETTINGS -> SettingsAndBatteryScreen(context = context)
             }
 
-            // First-open single-permission modal (only RECORD_AUDIO)
             if (!hasMicPermission) {
                 FirstOpenMicPermissionDialog(
                     onAllowClick = {
@@ -240,7 +279,6 @@ private fun AliaAppRoot() {
                 )
             }
 
-            // Just-in-time Contacts + Call permission dialog (only triggered on "Call ...")
             if (pendingCallCommand != null) {
                 AlertDialog(
                     onDismissRequest = {
@@ -254,7 +292,7 @@ private fun AliaAppRoot() {
                     text = {
                         Text(
                             "Alia only asks for Contacts and Phone permissions when you ask to call someone. " +
-                                "No call logs or contacts ever leave your device."
+                                "No contacts or call logs ever leave your device."
                         )
                     },
                     confirmButton = {
@@ -280,7 +318,6 @@ private fun AliaAppRoot() {
                 )
             }
 
-            // Just-in-time Exact Alarm permission dialog (only triggered on "Set alarm for ...")
             if (pendingAlarmCommand != null) {
                 AlertDialog(
                     onDismissRequest = {
@@ -339,10 +376,7 @@ private fun AliaAppRoot() {
                     textContentColor = AliaColors.TextSecondary,
                     title = { Text("Previous Crash Details") },
                     text = {
-                        Text(
-                            text = lastCrashMessage ?: "",
-                            fontSize = 11.sp
-                        )
+                        Text(text = lastCrashMessage ?: "", fontSize = 11.sp)
                     },
                     confirmButton = {
                         Button(
@@ -365,7 +399,10 @@ private fun AssistantScreen(
     serviceState: AliaServiceState.State,
     onRequestMic: () -> Unit,
     onTestAlia: () -> Unit,
-    onRestartService: () -> Unit
+    onRestartService: () -> Unit,
+    onOpenDiagnostics: () -> Unit,
+    onSelectClarification: (Int) -> Unit,
+    onCancelClarification: () -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "mic_pulse")
     val pulseScale by infiniteTransition.animateFloat(
@@ -378,54 +415,76 @@ private fun AssistantScreen(
         label = "scale"
     )
 
+    val phaseBadgeLabel = when {
+        !hasMicPermission -> "Mic Permission Needed"
+        serviceState.stoppedByNotificationSwipe -> "Paused"
+        serviceState.phase == ListeningPhase.COMMAND_WINDOW -> "Listening for command..."
+        serviceState.phase == ListeningPhase.PROCESSING -> "Processing..."
+        serviceState.phase == ListeningPhase.NEEDS_CLARIFICATION -> "Waiting for clarification"
+        serviceState.phase == ListeningPhase.EXECUTING -> "Executing action"
+        serviceState.phase == ListeningPhase.MIC_RECOVERING -> "Recovering microphone..."
+        serviceState.isServiceRunning -> "Ready · Say \"Alia\" or \"Hey Alia\""
+        else -> "Standby"
+    }
+
+    val phaseBadgeColor = when (serviceState.phase) {
+        ListeningPhase.COMMAND_WINDOW -> AliaColors.VioletGlow
+        ListeningPhase.NEEDS_CLARIFICATION -> Color(0xFFFBBF24)
+        ListeningPhase.MIC_RECOVERING -> Color(0xFFF87171)
+        ListeningPhase.EXECUTING -> Color(0xFF34D399)
+        else -> AliaColors.TextSecondary
+    }
+
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 24.dp, vertical = 20.dp),
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 24.dp, vertical = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.SpaceBetween
     ) {
-        // Header status & offline note
+        // Header + compact phase & engine indicator
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
-            Text(
-                text = "Alia",
-                fontSize = 28.sp,
-                fontWeight = FontWeight.Bold,
-                color = AliaColors.TextPrimary
-            )
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Spacer(modifier = Modifier.width(36.dp))
+                Text(
+                    text = "Alia",
+                    fontSize = 28.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = AliaColors.TextPrimary
+                )
+                IconButton(onClick = onOpenDiagnostics) {
+                    Icon(
+                        imageVector = Icons.Rounded.Tune,
+                        contentDescription = "Voice Calibration & Diagnostics",
+                        tint = AliaColors.VioletGlow
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-                text = when {
-                    !hasMicPermission -> "Microphone permission required to listen offline"
-                    serviceState.stoppedByNotificationSwipe ->
-                        "Listening stopped because notification was swiped away"
-                    serviceState.phase == ListeningPhase.COMMAND_WINDOW ->
-                        "Listening..."
-                    serviceState.isServiceRunning ->
-                        "Say \"Alia\" or \"Hey Alia\" · 100% offline"
-                    else -> "Standby · Tap Test Alia or Start Service"
-                },
+                text = phaseBadgeLabel,
                 fontSize = 14.sp,
+                fontWeight = FontWeight.Medium,
+                color = phaseBadgeColor,
+                textAlign = TextAlign.Center
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = "${serviceState.activeEngineName} · 100% offline",
+                fontSize = 11.sp,
                 color = AliaColors.TextSecondary,
                 textAlign = TextAlign.Center
             )
-            if (hasMicPermission && serviceState.wakeEngineStatus.isNotBlank()) {
-                Spacer(modifier = Modifier.height(4.dp))
-                Text(
-                    text = serviceState.wakeEngineStatus,
-                    fontSize = 12.sp,
-                    color = if (serviceState.wakeEngineStatus.startsWith("Wake error")) {
-                        Color(0xFFF87171)
-                    } else {
-                        AliaColors.VioletGlow.copy(alpha = 0.85f)
-                    },
-                    textAlign = TextAlign.Center
-                )
-            }
         }
 
-        // Swipe-away explanation banner when user dismisses the foreground notification
         if (serviceState.stoppedByNotificationSwipe) {
+            Spacer(modifier = Modifier.height(12.dp))
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -442,7 +501,7 @@ private fun AssistantScreen(
                 )
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "If you swipe away the \"Alia is listening...\" notification, Android stops background wake-word listening. Tap below to resume.",
+                    text = "Notification was swiped away. Tap below to resume offline wake detection.",
                     fontSize = 13.sp,
                     color = AliaColors.TextSecondary,
                     textAlign = TextAlign.Center
@@ -457,19 +516,20 @@ private fun AssistantScreen(
             }
         }
 
-        // Center big glowing violet microphone button
-        val voiceScale = if (serviceState.phase == ListeningPhase.WAKE_LISTENING) {
+        // Center voice-reactive orb
+        Spacer(modifier = Modifier.height(12.dp))
+        val voiceScale = if (serviceState.phase == ListeningPhase.WAKE_LISTENING || serviceState.phase == ListeningPhase.COMMAND_WINDOW) {
             pulseScale + (serviceState.micLevel * 0.24f)
         } else {
             pulseScale
         }
         Box(
             contentAlignment = Alignment.Center,
-            modifier = Modifier.size(220.dp)
+            modifier = Modifier.size(204.dp)
         ) {
             Box(
                 modifier = Modifier
-                    .size(200.dp)
+                    .size(188.dp)
                     .scale(voiceScale)
                     .clip(CircleShape)
                     .background(
@@ -484,7 +544,7 @@ private fun AssistantScreen(
             Box(
                 contentAlignment = Alignment.Center,
                 modifier = Modifier
-                    .size(136.dp)
+                    .size(132.dp)
                     .clip(CircleShape)
                     .background(
                         Brush.verticalGradient(
@@ -500,12 +560,70 @@ private fun AssistantScreen(
                     imageVector = Icons.Rounded.Mic,
                     contentDescription = "Tap to test Alia",
                     tint = Color.White,
-                    modifier = Modifier.size(52.dp)
+                    modifier = Modifier.size(50.dp)
                 )
             }
         }
 
-        // Below mic: Transcript ("What Alia heard") + Response + Test Alia button
+        // Interactive clarification card if contact match needs user choice
+        if (serviceState.clarificationOptions.isNotEmpty()) {
+            Spacer(modifier = Modifier.height(12.dp))
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(AliaColors.SurfaceCard)
+                    .border(1.dp, Color(0xFFFBBF24).copy(alpha = 0.55f), RoundedCornerShape(18.dp))
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = serviceState.clarificationPrompt.ifBlank { "Which contact did you mean?" },
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = AliaColors.TextPrimary
+                )
+                serviceState.clarificationOptions.forEachIndexed { idx, opt ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(AliaColors.ObsidianBg)
+                            .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(12.dp))
+                            .clickable { onSelectClarification(idx) }
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column {
+                            Text(
+                                text = opt.displayName,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AliaColors.TextPrimary
+                            )
+                            Text(
+                                text = "${opt.phoneLabel} · ${opt.maskedNumber}",
+                                fontSize = 12.sp,
+                                color = AliaColors.TextSecondary
+                            )
+                        }
+                        Text(
+                            text = "Call",
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = AliaColors.VioletGlow
+                        )
+                    }
+                }
+                TextButton(onClick = onCancelClarification) {
+                    Text("Cancel Call", color = AliaColors.TextSecondary)
+                }
+            }
+        }
+
+        // Below orb: Heard + Reply card + Test button
+        Spacer(modifier = Modifier.height(14.dp))
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
             modifier = Modifier.fillMaxWidth()
@@ -518,11 +636,23 @@ private fun AssistantScreen(
                     .border(1.dp, AliaColors.BorderHairline, RoundedCornerShape(18.dp))
                     .padding(16.dp)
             ) {
-                Text(
-                    text = "What Alia heard",
-                    fontSize = 12.sp,
-                    color = AliaColors.TextSecondary
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "What Alia heard",
+                        fontSize = 12.sp,
+                        color = AliaColors.TextSecondary
+                    )
+                    if (serviceState.selectedIntentLabel.isNotBlank()) {
+                        Text(
+                            text = serviceState.selectedIntentLabel,
+                            fontSize = 11.sp,
+                            color = AliaColors.VioletGlow.copy(alpha = 0.85f)
+                        )
+                    }
+                }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
                     text = serviceState.lastHeardText.ifBlank { "Waiting for \"Alia\" or \"Hey Alia\"..." },
@@ -557,7 +687,7 @@ private fun AssistantScreen(
 
             Spacer(modifier = Modifier.height(10.dp))
             Text(
-                text = "Alia uses ~2-5% battery per day · 100% offline",
+                text = "100% offline · Zero internet permission",
                 fontSize = 12.sp,
                 color = AliaColors.TextSecondary,
                 textAlign = TextAlign.Center
@@ -620,16 +750,17 @@ private fun FirstOpenMicPermissionDialog(onAllowClick: () -> Unit) {
 private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
     val commands = remember {
         listOf(
-            "Lights on" to "Also works with light on, torch on, or flashlight on",
+            "Alia, could you switch on my flashlight?" to "Also works with light on, torch on, or I need some light",
             "Lights off" to "Also works with light off, kill the light, or torch off",
             "What time is it" to "Speaks local phone time offline",
             "What day is today" to "Speaks today's day and date offline",
-            "Battery level" to "Reads exact battery percentage & charging status",
+            "How much battery do I have left?" to "Reads exact battery percentage & charging status",
             "Set timer for 5 minutes" to "Starts an offline countdown timer in Clock",
             "Volume up" to "Also works with louder, volume down, mute, or unmute",
             "What is 25 plus 17" to "Solves quick everyday math offline",
-            "Call Mom" to "Also accepts phone, dial, or ring + contact name",
-            "Open WhatsApp" to "Also opens YouTube, Camera, Messages, Calculator, Settings, Wi-Fi",
+            "Please call Joseph" to "Uses fuzzy/phonetic matching & asks when uncertain",
+            "When I say Chris, I mean Christopher" to "Teaches Alia a local contact nickname",
+            "Can you open WhatsApp for me?" to "Also opens Telegram, Chrome, YouTube, Camera, Messages, Calculator",
             "Set alarm for 6:30 AM" to "Also understands wake me up at 7 or spoken times"
         )
     }
@@ -649,7 +780,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \"Alia\" or \"Hey Alia\", wait for the chime & glow, then speak naturally.",
+                text = "Say \"Alia\" or \"Hey Alia\" and speak naturally—pre-roll audio captures immediate speech.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -716,7 +847,6 @@ private fun SettingsAndBatteryScreen(context: Context) {
             color = AliaColors.TextPrimary
         )
 
-        // Siri-style Floating Listening Overlay card (Display over other apps)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -770,7 +900,6 @@ private fun SettingsAndBatteryScreen(context: Context) {
             }
         }
 
-        // Required offline privacy statement for Play Protect transparency
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -786,19 +915,18 @@ private fun SettingsAndBatteryScreen(context: Context) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Alia works 100% offline. Your voice never leaves your phone. No internet permission.",
+                text = "Alia has zero INTERNET permission. Voice audio, transcripts, and contacts never leave your device.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
             Spacer(modifier = Modifier.height(8.dp))
             Text(
-                text = "Chime + vibration cue · Offline voice reply · Acts immediately on speech",
+                text = "Pre-roll capture · Boot resume · Local contact aliases",
                 fontSize = 12.sp,
                 color = AliaColors.VioletGlow
             )
         }
 
-        // 3-step Tecno / Infinix / Itel / Samsung Battery & Cleaner Checklist
         BatterySetupScreen(context = context)
     }
 }

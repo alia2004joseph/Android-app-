@@ -21,10 +21,6 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
-/**
- * Prevents aggressive OEM task killers (Tecno, Infinix, Itel, Samsung, Phone Master,
- * HiOS Cleaner) from terminating AliaListeningService overnight.
- */
 @Composable
 fun BatterySetupScreen(context: Context) {
     val prefs = remember { context.getSharedPreferences("alia_battery_setup", Context.MODE_PRIVATE) }
@@ -69,7 +65,7 @@ fun BatterySetupScreen(context: Context) {
 
         BatteryStepCard(
             stepTitle = "Step 3: Cleaner Whitelist",
-            description = "For Phone Master / HiOS Cleaner: Add Alia to Whitelist / Don't clean, otherwise it will kill Alia at 2am",
+            description = "For Phone Master / HiOS Cleaner: Add Alia to Whitelist / Don't clean, otherwise it will kill Alia overnight",
             completed = step3Done,
             buttonLabel = "Open App Settings",
             onActionClick = {

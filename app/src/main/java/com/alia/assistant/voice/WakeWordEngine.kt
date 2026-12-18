@@ -6,6 +6,7 @@ import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.media.audiofx.AutomaticGainControl
 import android.util.Log
 import androidx.core.content.ContextCompat
 import com.k2fsa.sherpa.onnx.KeywordSpotter
@@ -21,30 +22,53 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
+import kotlin.math.sqrt
+
+data class WakeTelemetry(
+    val rmsLevel: Float = 0f,
+    val peakLevel: Float = 0f,
+    val agcActive: Boolean = false,
+    val micHealthy: Boolean = true,
+    val sherpaFramesProcessed: Long = 0L,
+    val wakeDetectionCount: Int = 0,
+    val lastWakeKeyword: String = "",
+    val effectiveThreshold: Float = 0.15f
+)
 
 /**
  * Low-CPU, 100% offline wake-word + continuous mic pipeline backed by Sherpa-ONNX KWS.
- * Keeps ONE AudioRecord open across wake detection and Vosk command capture so the first
- * syllable of the user's command is never clipped by microphone teardown/reopen latency.
+ *
+ * Key reliability improvements:
+ * 1. Maintains a 1.5s PcmPreRollBuffer so immediate speech after "Alia" / "Hey Alia"
+ *    during chime/Vosk init is replayed seamlessly without clipping the first word.
+ * 2. Enables hardware AutomaticGainControl (when available) + gentle software normalization.
+ * 3. Recovers cleanly with exponential backoff if AudioRecord stalls or another app/call takes the mic.
+ * 4. Reads runtime Quiet / Balanced / Noisy / Custom threshold from AliaSettingsStore.
  */
 class WakeWordEngine(
     private val context: Context,
-    private val onWakeWordTriggered: () -> Unit,
+    private val onWakeWordTriggered: (String) -> Unit,
     private val onStatusChanged: (String) -> Unit = {},
-    private val onAudioLevel: (Float) -> Unit = {}
+    private val onAudioLevel: (Float) -> Unit = {},
+    private val onTelemetry: (WakeTelemetry) -> Unit = {},
+    private val onMicRecoveryChanged: (Boolean) -> Unit = {}
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keywordSpotter: KeywordSpotter? = null
+    private var loadedThreshold: Float = -1f
     private var listenJob: Job? = null
     private val isRunning = AtomicBoolean(false)
     private val commandPending = AtomicBoolean(false)
     private val sessionCounter = AtomicLong(0L)
+    private val preRollBuffer = PcmPreRollBuffer(capacitySamples = 24_000)
 
     @Volatile
     private var activeSessionId = 0L
@@ -62,7 +86,19 @@ class WakeWordEngine(
     private var commandSessionStartMs: Long = 0L
 
     @Volatile
-    private var commandCompletion: CompletableDeferred<List<String>>? = null
+    private var commandCompletion: CompletableDeferred<List<RecognitionCandidate>>? = null
+
+    @Volatile
+    private var wakeSampleCursor: Long = 0L
+
+    @Volatile
+    private var sherpaFramesCount: Long = 0L
+
+    @Volatile
+    private var wakeHitCount: Int = 0
+
+    @Volatile
+    private var lastKeywordLabel: String = ""
 
     fun isLoopActive(): Boolean = isRunning.get() && listenJob?.isActive == true
 
@@ -77,6 +113,32 @@ class WakeWordEngine(
         commandPending.set(false)
     }
 
+    fun resetTelemetryCounters() {
+        wakeHitCount = 0
+        lastKeywordLabel = ""
+        onTelemetry(
+            WakeTelemetry(
+                effectiveThreshold = AliaSettingsStore.getEffectiveThreshold(context),
+                sherpaFramesProcessed = sherpaFramesCount,
+                wakeDetectionCount = 0,
+                lastWakeKeyword = ""
+            )
+        )
+    }
+
+    fun reloadSensitivity() {
+        val wasRunning = isLoopActive()
+        val desired = AliaSettingsStore.getEffectiveThreshold(context)
+        if (kotlin.math.abs(desired - loadedThreshold) < 0.001f && wasRunning) return
+        stop()
+        runCatching { keywordSpotter?.release() }
+        keywordSpotter = null
+        loadedThreshold = -1f
+        if (wasRunning || ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+            start()
+        }
+    }
+
     fun start() {
         if (!isRunning.compareAndSet(false, true)) return
         if (listenJob?.isActive == true) return
@@ -88,6 +150,7 @@ class WakeWordEngine(
         if (!hasMic) {
             isRunning.set(false)
             onStatusChanged("Wake error: Microphone permission missing")
+            onTelemetry(WakeTelemetry(micHealthy = false, effectiveThreshold = AliaSettingsStore.getEffectiveThreshold(context)))
             return
         }
 
@@ -96,62 +159,143 @@ class WakeWordEngine(
         onStatusChanged("Loading offline wake model...")
 
         listenJob = scope.launch {
-            var recorder: AudioRecord? = null
-            var stream: OnlineStream? = null
-            try {
-                val spotter = ensureSpotterInitialized() ?: return@launch
+            var retryDelayMs = 600L
+            while (isActive && isRunning.get()) {
+                var recorder: AudioRecord? = null
+                var agc: AutomaticGainControl? = null
+                var stream: OnlineStream? = null
 
-                val sampleRate = 16000
-                val chunkSamples = (sampleRate * 0.05).toInt() // 50ms low-latency frames
-                val minBuf = AudioRecord.getMinBufferSize(
-                    sampleRate,
-                    AudioFormat.CHANNEL_IN_MONO,
-                    AudioFormat.ENCODING_PCM_16BIT
-                )
-                if (minBuf <= 0) {
-                    Log.w(TAG, "AudioRecord buffer unavailable on this device.")
-                    onStatusChanged("Wake error: Microphone buffer unavailable")
-                    return@launch
-                }
+                try {
+                    val threshold = AliaSettingsStore.getEffectiveThreshold(context)
+                    val spotter = ensureSpotterInitialized(threshold) ?: return@launch
 
-                val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2 * 4)
-                val rec = openAudioRecord(sampleRate, bufferBytes) ?: run {
-                    onStatusChanged("Wake error: Microphone busy or unavailable")
-                    return@launch
-                }
-                recorder = rec
-                audioRecord = rec
-                rec.startRecording()
+                    val sampleRate = 16000
+                    val chunkSamples = (sampleRate * 0.05).toInt() // 50ms low-latency frames
+                    val minBuf = AudioRecord.getMinBufferSize(
+                        sampleRate,
+                        AudioFormat.CHANNEL_IN_MONO,
+                        AudioFormat.ENCODING_PCM_16BIT
+                    )
+                    if (minBuf <= 0) {
+                        Log.w(TAG, "AudioRecord buffer unavailable on this device.")
+                        onMicRecoveryChanged(true)
+                        onStatusChanged("Mic recovering (buffer unavailable)...")
+                        delay(retryDelayMs)
+                        retryDelayMs = (retryDelayMs * 2).coerceAtMost(4000L)
+                        continue
+                    }
 
-                val activeStream = spotter.createStream()
-                stream = activeStream
-                val shortBuffer = ShortArray(chunkSamples)
-                var frameCounter = 0
+                    val bufferBytes = maxOf(minBuf * 2, chunkSamples * 2 * 6)
+                    val rec = openAudioRecord(sampleRate, bufferBytes) ?: run {
+                        onMicRecoveryChanged(true)
+                        onStatusChanged("Mic busy or paused by another app — retrying...")
+                        onTelemetry(
+                            WakeTelemetry(
+                                micHealthy = false,
+                                effectiveThreshold = threshold,
+                                sherpaFramesProcessed = sherpaFramesCount,
+                                wakeDetectionCount = wakeHitCount,
+                                lastWakeKeyword = lastKeywordLabel
+                            )
+                        )
+                        delay(retryDelayMs)
+                        retryDelayMs = (retryDelayMs * 2).coerceAtMost(4000L)
+                        continue
+                    }
 
-                onStatusChanged("Wake mic active · Say \"Alia\" or \"Hey Alia\"")
+                    recorder = rec
+                    audioRecord = rec
+                    val agcEnabled = attachAgcIfAvailable(rec).also { (enabled, effect) ->
+                        agc = effect
+                        if (enabled) Log.i(TAG, "Hardware AutomaticGainControl enabled")
+                    }.first
 
-                while (isActive) {
-                    val read = rec.read(shortBuffer, 0, shortBuffer.size)
-                    if (read > 0) {
-                        var sumSq = 0.0
-                        val floatSamples = FloatArray(read) { idx ->
-                            val s = shortBuffer[idx].toDouble()
-                            sumSq += s * s
-                            shortBuffer[idx] / 32768.0f
+                    rec.startRecording()
+                    retryDelayMs = 600L
+                    onMicRecoveryChanged(false)
+                    preRollBuffer.clear()
+
+                    val activeStream = spotter.createStream()
+                    stream = activeStream
+                    val rawBuffer = ShortArray(chunkSamples)
+                    val boostedBuffer = ShortArray(chunkSamples)
+                    var frameCounter = 0
+                    var consecutiveZeroReads = 0
+
+                    onStatusChanged(
+                        "Wake mic active · Threshold ${String.format(java.util.Locale.US, "%.2f", threshold)}"
+                    )
+
+                    while (isActive && isRunning.get()) {
+                        val read = rec.read(rawBuffer, 0, rawBuffer.size)
+                        if (read < 0) {
+                            Log.w(TAG, "AudioRecord read error code=$read — restarting mic")
+                            break
                         }
+                        if (read == 0) {
+                            consecutiveZeroReads++
+                            if (consecutiveZeroReads >= 25) {
+                                Log.w(TAG, "AudioRecord returned 25 consecutive zero frames — recovering")
+                                break
+                            }
+                            delay(20L)
+                            continue
+                        }
+                        consecutiveZeroReads = 0
+
+                        var sumSq = 0.0
+                        var maxAbs = 0
+                        for (idx in 0 until read) {
+                            val s = rawBuffer[idx].toInt()
+                            val absVal = abs(s)
+                            if (absVal > maxAbs) maxAbs = absVal
+                            sumSq += s.toDouble() * s.toDouble()
+                        }
+
+                        // Gentle software normalization on quiet microphones (capped at 2.8x to prevent noise floor blow-up)
+                        val softwareGain = if (!agcEnabled && maxAbs in 180..3200) {
+                            (6500f / maxAbs.toFloat()).coerceIn(1.0f, 2.8f)
+                        } else {
+                            1.0f
+                        }
+
+                        val floatSamples = FloatArray(read) { idx ->
+                            val scaled = (rawBuffer[idx] * softwareGain)
+                                .toInt()
+                                .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+                            boostedBuffer[idx] = scaled.toShort()
+                            scaled / 32768.0f
+                        }
+
+                        // Append boosted PCM into circular 1.5s pre-roll RAM buffer
+                        preRollBuffer.append(boostedBuffer, read)
+
+                        val rms = sqrt(sumSq / read) / 32768.0
+                        val normLevel = (rms * 14.0).toFloat().coerceIn(0f, 1f)
+                        val peakNorm = (maxAbs / 32768.0f).coerceIn(0f, 1f)
 
                         frameCounter++
                         if (frameCounter % 2 == 0) {
-                            val rms = kotlin.math.sqrt(sumSq / read) / 32768.0
-                            val normalized = (rms * 14.0).toFloat().coerceIn(0f, 1f)
-                            onAudioLevel(normalized)
+                            onAudioLevel(normLevel)
+                            onTelemetry(
+                                WakeTelemetry(
+                                    rmsLevel = normLevel,
+                                    peakLevel = peakNorm,
+                                    agcActive = agcEnabled,
+                                    micHealthy = true,
+                                    sherpaFramesProcessed = sherpaFramesCount,
+                                    wakeDetectionCount = wakeHitCount,
+                                    lastWakeKeyword = lastKeywordLabel,
+                                    effectiveThreshold = threshold
+                                )
+                            )
                         }
 
                         val cmdSession = activeCommandSession
                         if (cmdSession != null) {
                             val now = System.currentTimeMillis()
                             if (now >= commandGuardUntilMs) {
-                                cmdSession.acceptAudio(shortBuffer, read)
+                                cmdSession.acceptAudio(boostedBuffer, read)
                             }
                             if (cmdSession.shouldFinish(now, commandSessionStartMs)) {
                                 val candidates = runCatching { cmdSession.finishAndGetCandidates() }
@@ -164,66 +308,114 @@ class WakeWordEngine(
                                 deferred?.complete(candidates)
                             }
                         } else if (!commandPending.get()) {
+                            sherpaFramesCount++
                             activeStream.acceptWaveform(floatSamples, sampleRate)
                             while (spotter.isReady(activeStream)) {
                                 spotter.decode(activeStream)
-                                val detected = spotter.getResult(activeStream).keyword
+                                val detected = spotter.getResult(activeStream).keyword.trim()
                                 if (detected.isNotBlank()) {
                                     spotter.reset(activeStream)
+                                    wakeSampleCursor = preRollBuffer.currentCursor()
+                                    wakeHitCount++
+                                    lastKeywordLabel = detected
                                     commandPending.set(true)
                                     onAudioLevel(0f)
-                                    onWakeWordTriggered()
+                                    onTelemetry(
+                                        WakeTelemetry(
+                                            rmsLevel = normLevel,
+                                            peakLevel = peakNorm,
+                                            agcActive = agcEnabled,
+                                            micHealthy = true,
+                                            sherpaFramesProcessed = sherpaFramesCount,
+                                            wakeDetectionCount = wakeHitCount,
+                                            lastWakeKeyword = detected,
+                                            effectiveThreshold = threshold
+                                        )
+                                    )
+                                    onWakeWordTriggered(detected)
                                     break
                                 }
                             }
                         }
                     }
+
+                    // If loop exited while still supposed to run, signal recovery before next retry
+                    if (isActive && isRunning.get()) {
+                        onMicRecoveryChanged(true)
+                        onStatusChanged("Mic recovering after interruption...")
+                        delay(retryDelayMs)
+                        retryDelayMs = (retryDelayMs * 2).coerceAtMost(4000L)
+                    }
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Wake-word mic cycle exception: ${e.message}")
+                    if (isActive && isRunning.get()) {
+                        onMicRecoveryChanged(true)
+                        onStatusChanged("Mic recovering: ${e.message ?: "retrying"}")
+                        delay(retryDelayMs)
+                        retryDelayMs = (retryDelayMs * 2).coerceAtMost(4000L)
+                    }
+                } finally {
+                    val dangling = activeCommandSession
+                    if (dangling != null) {
+                        val fallback = runCatching { dangling.finishAndGetCandidates() }.getOrDefault(emptyList())
+                        commandCompletion?.let { if (!it.isCompleted) it.complete(fallback) }
+                    } else {
+                        commandCompletion?.let { if (!it.isCompleted) it.complete(emptyList()) }
+                    }
+                    activeCommandSession = null
+                    commandCompletion = null
+                    commandPending.set(false)
+                    runCatching { stream?.release() }
+                    runCatching { agc?.release() }
+                    runCatching { recorder?.stop() }
+                    runCatching { recorder?.release() }
+                    if (audioRecord === recorder) audioRecord = null
                 }
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                Log.w(TAG, "Wake-word loop stopped: ${e.message}")
-                onStatusChanged("Wake error: ${e.message ?: "Stopped"}")
-            } finally {
-                onAudioLevel(0f)
-                val dangling = activeCommandSession
-                if (dangling != null) {
-                    val fallback = runCatching { dangling.finishAndGetCandidates() }.getOrDefault(emptyList())
-                    commandCompletion?.let { if (!it.isCompleted) it.complete(fallback) }
-                } else {
-                    commandCompletion?.let { if (!it.isCompleted) it.complete(emptyList()) }
-                }
-                activeCommandSession = null
-                commandCompletion = null
-                commandPending.set(false)
-                if (activeSessionId == mySession) {
-                    isRunning.set(false)
-                }
-                runCatching { stream?.release() }
-                runCatching { recorder?.stop() }
-                runCatching { recorder?.release() }
-                if (audioRecord === recorder) audioRecord = null
+            }
+
+            onAudioLevel(0f)
+            onMicRecoveryChanged(false)
+            if (activeSessionId == mySession) {
+                isRunning.set(false)
             }
         }
     }
 
     /**
      * Captures the user's command on the ALREADY-OPEN AudioRecord when the wake loop is active,
-     * eliminating mic reopen clipping. Falls back to standalone AudioRecord if wake loop isn't active.
+     * replaying any post-wake PCM frames captured in PcmPreRollBuffer during chime/session setup.
      */
     suspend fun captureCommandWithOpenMic(
         session: VoskCommandRecognizer.CommandSession,
-        chimeGuardMs: Long = 130L
-    ): List<String> {
+        chimeGuardMs: Long = 0L,
+        replayPreRoll: Boolean = true
+    ): List<RecognitionCandidate> {
         if (isLoopActive()) {
-            val deferred = CompletableDeferred<List<String>>()
+            if (replayPreRoll && wakeSampleCursor > 0L) {
+                val postWakePcm = preRollBuffer.extractSince(wakeSampleCursor)
+                if (postWakePcm.isNotEmpty()) {
+                    var offset = 0
+                    val step = 800 // 50ms slices
+                    while (offset < postWakePcm.size) {
+                        val len = minOf(step, postWakePcm.size - offset)
+                        val slice = postWakePcm.copyOfRange(offset, offset + len)
+                        session.acceptAudio(slice, slice.size)
+                        offset += len
+                    }
+                }
+            }
+            wakeSampleCursor = 0L
+
+            val deferred = CompletableDeferred<List<RecognitionCandidate>>()
             val now = System.currentTimeMillis()
             commandSessionStartMs = now
             commandGuardUntilMs = now + chimeGuardMs
             commandCompletion = deferred
             activeCommandSession = session
 
-            val captured = withTimeoutOrNull(11_000L) {
+            val captured = withTimeoutOrNull(11_500L) {
                 deferred.await()
             }
             if (captured != null) return captured
@@ -241,7 +433,7 @@ class WakeWordEngine(
     private suspend fun captureStandalone(
         session: VoskCommandRecognizer.CommandSession,
         chimeGuardMs: Long
-    ): List<String> = withContext(Dispatchers.IO) {
+    ): List<RecognitionCandidate> = withContext(Dispatchers.IO) {
         val sampleRate = 16000
         val chunkSamples = (sampleRate * 0.05).toInt()
         val minBuf = AudioRecord.getMinBufferSize(
@@ -259,7 +451,9 @@ class WakeWordEngine(
             return@withContext emptyList()
         }
 
+        var agc: AutomaticGainControl? = null
         try {
+            agc = attachAgcIfAvailable(rec).second
             rec.startRecording()
             val startMs = System.currentTimeMillis()
             val guardUntilMs = startMs + chimeGuardMs
@@ -280,9 +474,23 @@ class WakeWordEngine(
             runCatching { session.finishAndGetCandidates() }.getOrDefault(emptyList())
         } finally {
             commandPending.set(false)
+            runCatching { agc?.release() }
             runCatching { rec.stop() }
             runCatching { rec.release() }
         }
+    }
+
+    private fun attachAgcIfAvailable(rec: AudioRecord): Pair<Boolean, AutomaticGainControl?> {
+        return runCatching {
+            if (!AutomaticGainControl.isAvailable()) return@runCatching false to null
+            val effect = AutomaticGainControl.create(rec.audioSessionId)
+            if (effect != null) {
+                effect.enabled = true
+                effect.enabled to effect
+            } else {
+                false to null
+            }
+        }.getOrDefault(false to null)
     }
 
     private fun openAudioRecord(sampleRate: Int, bufferBytes: Int): AudioRecord? {
@@ -335,8 +543,13 @@ class WakeWordEngine(
         scope.cancel()
     }
 
-    private fun ensureSpotterInitialized(): KeywordSpotter? {
-        if (keywordSpotter != null) return keywordSpotter
+    private fun ensureSpotterInitialized(threshold: Float): KeywordSpotter? {
+        if (keywordSpotter != null && kotlin.math.abs(loadedThreshold - threshold) < 0.001f) {
+            return keywordSpotter
+        }
+        runCatching { keywordSpotter?.release() }
+        keywordSpotter = null
+
         return runCatching {
             val modelConfig = getKwsModelConfig(type = 1)
                 ?: error("Sherpa KWS model config unavailable")
@@ -345,10 +558,11 @@ class WakeWordEngine(
                 modelConfig = modelConfig,
                 keywordsFile = getKeywordsFile(type = 1),
                 keywordsScore = 2.0f,
-                keywordsThreshold = 0.08f
+                keywordsThreshold = threshold
             )
             KeywordSpotter(assetManager = context.assets, config = config).also {
                 keywordSpotter = it
+                loadedThreshold = threshold
             }
         }.getOrElse { error ->
             Log.w(

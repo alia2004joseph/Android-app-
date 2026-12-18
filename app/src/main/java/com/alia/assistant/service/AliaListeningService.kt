@@ -18,6 +18,10 @@ import androidx.core.content.ContextCompat
 import com.alia.assistant.MainActivity
 import com.alia.assistant.intent.LocalIntentMatcher
 import com.alia.assistant.ui.SiriListeningOverlay
+import com.alia.assistant.voice.AliaSettingsStore
+import com.alia.assistant.voice.AndroidOnDeviceSpeechEngine
+import com.alia.assistant.voice.RecognitionCandidate
+import com.alia.assistant.voice.RecognitionEngineMode
 import com.alia.assistant.voice.VoskCommandRecognizer
 import com.alia.assistant.voice.WakeFeedbackHelper
 import com.alia.assistant.voice.WakeWordEngine
@@ -30,6 +34,10 @@ import kotlinx.coroutines.flow.update
 enum class ListeningPhase {
     WAKE_LISTENING,
     COMMAND_WINDOW,
+    PROCESSING,
+    NEEDS_CLARIFICATION,
+    EXECUTING,
+    MIC_RECOVERING,
     STOPPED
 }
 
@@ -47,6 +55,18 @@ object AliaServiceState {
         val lastResponseText: String = "",
         val wakeEngineStatus: String = "",
         val micLevel: Float = 0f,
+        val peakLevel: Float = 0f,
+        val agcActive: Boolean = false,
+        val micHealthy: Boolean = true,
+        val sherpaFramesProcessed: Long = 0L,
+        val wakeDetectionCount: Int = 0,
+        val lastWakeKeyword: String = "",
+        val effectiveThreshold: Float = 0.15f,
+        val activeEngineName: String = RecognitionEngineMode.VOSK_GRAMMAR.label,
+        val lastCandidates: List<RecognitionCandidate> = emptyList(),
+        val selectedIntentLabel: String = "",
+        val clarificationPrompt: String = "",
+        val clarificationOptions: List<LocalIntentMatcher.ClarificationOption> = emptyList(),
         val pendingPermissionPrompt: PendingPermission? = null
     )
 
@@ -70,21 +90,12 @@ object AliaServiceState {
     }
 }
 
-/**
- * Foreground service that keeps "Alia" / "Hey Alia" wake-word detection active even when the screen is off.
- *
- * BATTERY & PLAY PROTECT DESIGN:
- * - Uses START_STICKY so Android restarts the service if reclaimed under memory pressure.
- * - Does NOT acquire any screen wakelock—lets the phone sleep normally.
- * - Keeps ONE AudioRecord open across wake detection and command capture (zero-gap handoff).
- * - Runs offline Vosk recognition only when woken, acting immediately once the command is spoken.
- * - Attaches a deleteIntent so swiping away the notification cleanly stops background listening.
- */
 class AliaListeningService : Service() {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private lateinit var wakeWordEngine: WakeWordEngine
     private lateinit var voskRecognizer: VoskCommandRecognizer
+    private lateinit var androidOnDeviceEngine: AndroidOnDeviceSpeechEngine
     private lateinit var wakeFeedbackHelper: WakeFeedbackHelper
     private lateinit var siriOverlay: SiriListeningOverlay
     private var commandWindowJob: Job? = null
@@ -94,20 +105,55 @@ class AliaListeningService : Service() {
         createNotificationChannel()
         wakeFeedbackHelper = WakeFeedbackHelper(applicationContext)
         siriOverlay = SiriListeningOverlay(applicationContext)
+        voskRecognizer = VoskCommandRecognizer(applicationContext)
+        androidOnDeviceEngine = AndroidOnDeviceSpeechEngine()
+
         wakeWordEngine = WakeWordEngine(
             context = applicationContext,
-            onWakeWordTriggered = {
-                serviceScope.launch { onWakeWordDetected() }
+            onWakeWordTriggered = { keyword ->
+                serviceScope.launch { onWakeWordDetected(keyword) }
             },
             onStatusChanged = { status ->
                 AliaServiceState.updateState { it.copy(wakeEngineStatus = status) }
             },
             onAudioLevel = { level ->
                 AliaServiceState.updateState { it.copy(micLevel = level) }
+            },
+            onTelemetry = { telemetry ->
+                AliaServiceState.updateState {
+                    it.copy(
+                        micLevel = telemetry.rmsLevel,
+                        peakLevel = telemetry.peakLevel,
+                        agcActive = telemetry.agcActive,
+                        micHealthy = telemetry.micHealthy,
+                        sherpaFramesProcessed = telemetry.sherpaFramesProcessed,
+                        wakeDetectionCount = telemetry.wakeDetectionCount,
+                        lastWakeKeyword = telemetry.lastWakeKeyword,
+                        effectiveThreshold = telemetry.effectiveThreshold
+                    )
+                }
+            },
+            onMicRecoveryChanged = { recovering ->
+                AliaServiceState.updateState { state ->
+                    if (recovering && state.phase == ListeningPhase.WAKE_LISTENING) {
+                        state.copy(phase = ListeningPhase.MIC_RECOVERING, micHealthy = false)
+                    } else if (!recovering && state.phase == ListeningPhase.MIC_RECOVERING) {
+                        state.copy(phase = ListeningPhase.WAKE_LISTENING, micHealthy = true)
+                    } else {
+                        state.copy(micHealthy = !recovering)
+                    }
+                }
             }
         )
-        voskRecognizer = VoskCommandRecognizer(applicationContext)
-        // Preload offline Vosk model in background so first wake command responds immediately
+
+        AliaServiceState.updateState {
+            it.copy(
+                stoppedByNotificationSwipe = AliaSettingsStore.wasStoppedByNotificationSwipe(applicationContext),
+                effectiveThreshold = AliaSettingsStore.getEffectiveThreshold(applicationContext),
+                activeEngineName = resolveActiveEngineDisplayName()
+            )
+        }
+
         serviceScope.launch(Dispatchers.IO) {
             voskRecognizer.preloadModel()
         }
@@ -116,11 +162,14 @@ class AliaListeningService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP_BY_SWIPE -> {
+                AliaSettingsStore.setStoppedByNotificationSwipe(applicationContext, true)
                 AliaServiceState.updateState {
                     it.copy(
                         isServiceRunning = false,
                         stoppedByNotificationSwipe = true,
-                        phase = ListeningPhase.STOPPED
+                        phase = ListeningPhase.STOPPED,
+                        clarificationPrompt = "",
+                        clarificationOptions = emptyList()
                     )
                 }
                 stopSelf()
@@ -132,13 +181,39 @@ class AliaListeningService : Service() {
                     stopSelf()
                     return START_NOT_STICKY
                 }
-                onWakeWordDetected()
+                AliaSettingsStore.setStoppedByNotificationSwipe(applicationContext, false)
+                onWakeWordDetected("MANUAL_TEST")
+                return START_STICKY
+            }
+
+            ACTION_RELOAD_SENSITIVITY -> {
+                AliaServiceState.updateState {
+                    it.copy(
+                        effectiveThreshold = AliaSettingsStore.getEffectiveThreshold(applicationContext),
+                        activeEngineName = resolveActiveEngineDisplayName()
+                    )
+                }
+                wakeWordEngine.reloadSensitivity()
+                return START_STICKY
+            }
+
+            ACTION_RESET_CALIBRATION -> {
+                wakeWordEngine.resetTelemetryCounters()
+                return START_STICKY
+            }
+
+            ACTION_SELECT_CLARIFICATION -> {
+                val index = intent.getIntExtra(EXTRA_OPTION_INDEX, -1)
+                handleTappedClarification(index)
+                return START_STICKY
+            }
+
+            ACTION_CANCEL_CLARIFICATION -> {
+                cancelPendingClarification()
                 return START_STICKY
             }
         }
 
-        // Guard Android 14+ foregroundServiceType="microphone" requirement:
-        // RECORD_AUDIO must already be granted before calling startForeground().
         val hasMic = ContextCompat.checkSelfPermission(
             this,
             Manifest.permission.RECORD_AUDIO
@@ -153,8 +228,24 @@ class AliaListeningService : Service() {
             stopSelf()
             return START_NOT_STICKY
         }
+
+        AliaSettingsStore.setStoppedByNotificationSwipe(applicationContext, false)
         startWakeWordLoop()
         return START_STICKY
+    }
+
+    private fun resolveActiveEngineDisplayName(): String {
+        val mode = AliaSettingsStore.getEngineMode(applicationContext)
+        return when (mode) {
+            RecognitionEngineMode.ANDROID_ON_DEVICE ->
+                if (androidOnDeviceEngine.isAvailable(applicationContext)) {
+                    androidOnDeviceEngine.displayName
+                } else {
+                    "Vosk Offline (Grammar Fallback)"
+                }
+            RecognitionEngineMode.VOSK_OPEN -> "Vosk Offline (Open)"
+            RecognitionEngineMode.VOSK_GRAMMAR -> "Vosk Offline (Grammar)"
+        }
     }
 
     private fun ensureForegroundStarted(): Boolean {
@@ -171,9 +262,7 @@ class AliaListeningService : Service() {
                 startForeground(NOTIFICATION_ID, notification)
             }
             true
-        }.getOrElse {
-            false
-        }
+        }.getOrElse { false }
     }
 
     private fun updateNotificationText(text: String) {
@@ -189,87 +278,221 @@ class AliaListeningService : Service() {
             it.copy(
                 isServiceRunning = true,
                 stoppedByNotificationSwipe = false,
-                phase = ListeningPhase.WAKE_LISTENING
+                phase = ListeningPhase.WAKE_LISTENING,
+                activeEngineName = resolveActiveEngineDisplayName()
             )
         }
         wakeWordEngine.start()
     }
 
-    /**
-     * WAKE WORD HOOK ("Alia" / "Hey Alia"):
-     * Plays a crisp 90ms chime + subtle vibration, pops up the Siri-style floating glow,
-     * switches the already-open AudioRecord seamlessly into Vosk command capture (no mic reopen gap),
-     * evaluates N-best hypotheses, executes the command immediately, speaks an offline reply,
-     * and returns seamlessly to low-power wake standby.
-     */
-    fun onWakeWordDetected() {
+    fun onWakeWordDetected(keywordLabel: String = "Wake") {
         if (commandWindowJob?.isActive == true) return
 
         commandWindowJob = serviceScope.launch {
-            wakeWordEngine.markCommandPending()
-            wakeFeedbackHelper.playWakeChimeAndVibrate()
+            val startedMs = System.currentTimeMillis()
+            val mode = AliaSettingsStore.getEngineMode(applicationContext)
+            val engineLabel = resolveActiveEngineDisplayName()
 
+            wakeWordEngine.markCommandPending()
             AliaServiceState.updateState {
                 it.copy(
                     phase = ListeningPhase.COMMAND_WINDOW,
                     lastHeardText = "Listening...",
-                    lastResponseText = ""
+                    lastResponseText = "",
+                    activeEngineName = engineLabel,
+                    clarificationPrompt = "",
+                    clarificationOptions = emptyList()
                 )
             }
             updateNotificationText("Alia is listening...")
-            siriOverlay.showListening(partialText = "Say a command...")
 
-            val session = voskRecognizer.createSession { partial ->
-                serviceScope.launch {
-                    AliaServiceState.updateState { it.copy(lastHeardText = partial) }
-                    siriOverlay.updateListening(partialText = partial)
-                }
-            }
+            val candidates = captureOnceWithSelectedEngine(mode, isFollowUp = false)
 
-            val candidates = if (session != null) {
-                try {
-                    wakeWordEngine.captureCommandWithOpenMic(session, chimeGuardMs = 130L)
-                } finally {
-                    session.close()
-                }
-            } else {
-                wakeWordEngine.clearCommandPending()
-                emptyList()
-            }
-
-            if (candidates.isNotEmpty()) {
-                val (heard, reply) = LocalIntentMatcher.executeBestMatch(applicationContext, candidates)
-                AliaServiceState.updateState {
-                    it.copy(
-                        lastHeardText = heard,
-                        lastResponseText = reply
-                    )
-                }
-                siriOverlay.showResult(heard, reply)
-                wakeFeedbackHelper.speakOffline(reply)
-            } else {
+            if (candidates.isEmpty()) {
                 wakeWordEngine.clearCommandPending()
                 val fallbackMsg = "No command heard."
                 AliaServiceState.updateState {
                     it.copy(
                         lastHeardText = "No command heard",
-                        lastResponseText = fallbackMsg
+                        lastResponseText = fallbackMsg,
+                        lastCandidates = emptyList(),
+                        selectedIntentLabel = "none"
                     )
                 }
+                AliaSettingsStore.appendDebugLog(applicationContext, "WAKE=$keywordLabel ENGINE=$engineLabel -> (no speech)")
                 siriOverlay.showResult("No command heard", fallbackMsg)
+                returnToWakeListening()
+                return@launch
             }
 
-            if (wakeWordEngine.isLoopActive()) {
-                updateNotificationText("Alia is listening... Tap to open")
+            AliaServiceState.updateState {
+                it.copy(
+                    phase = ListeningPhase.PROCESSING,
+                    lastCandidates = candidates
+                )
+            }
+
+            val report = LocalIntentMatcher.executeBestMatchDetailed(applicationContext, candidates)
+            val latencyMs = System.currentTimeMillis() - startedMs
+            AliaSettingsStore.appendDebugLog(
+                applicationContext,
+                "WAKE=$keywordLabel ENGINE=$engineLabel (${latencyMs}ms) HEARD='${report.heardText}' INTENT=${report.intentLabel} ALTS=${candidates.joinToString(" | ") { it.text }}"
+            )
+
+            if (report.clarificationOptions.isNotEmpty()) {
                 AliaServiceState.updateState {
                     it.copy(
-                        isServiceRunning = true,
-                        phase = ListeningPhase.WAKE_LISTENING
+                        phase = ListeningPhase.NEEDS_CLARIFICATION,
+                        lastHeardText = report.heardText,
+                        lastResponseText = report.replyText,
+                        selectedIntentLabel = report.intentLabel,
+                        clarificationPrompt = report.clarificationPrompt,
+                        clarificationOptions = report.clarificationOptions
                     )
                 }
-            } else if (!AliaServiceState.state.value.stoppedByNotificationSwipe) {
-                startWakeWordLoop()
+                siriOverlay.showResult(report.heardText, report.clarificationPrompt)
+                wakeFeedbackHelper.speakOffline(report.clarificationPrompt)
+                delay(1500L)
+
+                // Listen once for hands-free voice clarification if user hasn't tapped already
+                if (AliaServiceState.state.value.clarificationOptions.isNotEmpty()) {
+                    val followUp = captureOnceWithSelectedEngine(mode, isFollowUp = true)
+                    val activeOptions = AliaServiceState.state.value.clarificationOptions
+                    if (followUp.isNotEmpty() && activeOptions.isNotEmpty()) {
+                        var handled = false
+                        for (cand in followUp) {
+                            when (val sel = LocalIntentMatcher.resolveClarificationReply(cand.text, activeOptions)) {
+                                is LocalIntentMatcher.ClarificationSelection.Selected -> {
+                                    val dialReply = LocalIntentMatcher.dialClarificationOption(applicationContext, sel.option)
+                                    finishClarificationState(cand.text, dialReply, "call_clarified")
+                                    handled = true
+                                    break
+                                }
+                                is LocalIntentMatcher.ClarificationSelection.Cancelled -> {
+                                    finishClarificationState(cand.text, "Call cancelled.", "call_cancelled")
+                                    handled = true
+                                    break
+                                }
+                                is LocalIntentMatcher.ClarificationSelection.Unrecognized -> Unit
+                            }
+                        }
+                        if (!handled) {
+                            AliaServiceState.updateState {
+                                it.copy(lastResponseText = "Tap a contact below to call, or say cancel.")
+                            }
+                        }
+                    }
+                }
+                returnToWakeListening(keepClarificationCard = AliaServiceState.state.value.clarificationOptions.isNotEmpty())
+                return@launch
             }
+
+            AliaServiceState.updateState {
+                it.copy(
+                    phase = ListeningPhase.EXECUTING,
+                    lastHeardText = report.heardText,
+                    lastResponseText = report.replyText,
+                    selectedIntentLabel = report.intentLabel
+                )
+            }
+            siriOverlay.showResult(report.heardText, report.replyText)
+            wakeFeedbackHelper.speakOffline(report.replyText)
+            returnToWakeListening()
+        }
+    }
+
+    private suspend fun captureOnceWithSelectedEngine(
+        mode: RecognitionEngineMode,
+        isFollowUp: Boolean
+    ): List<RecognitionCandidate> {
+        val useOnDeviceSystem = mode == RecognitionEngineMode.ANDROID_ON_DEVICE &&
+            androidOnDeviceEngine.isAvailable(applicationContext)
+
+        if (useOnDeviceSystem) {
+            // Release AudioRecord briefly so system on-device SpeechRecognizer can bind the mic exclusively
+            wakeWordEngine.stop()
+            if (!isFollowUp) {
+                wakeFeedbackHelper.playWakeChimeAndVibrate()
+            }
+            siriOverlay.showListening(partialText = if (isFollowUp) "Say name, number, or cancel..." else "Say a command...")
+            val outcome = androidOnDeviceEngine.recognizeOnce(
+                context = applicationContext,
+                onPartial = { partial ->
+                    serviceScope.launch {
+                        AliaServiceState.updateState { it.copy(lastHeardText = partial) }
+                        siriOverlay.updateListening(partial)
+                    }
+                }
+            )
+            return outcome.candidates
+        }
+
+        // Pre-create Vosk session BEFORE chime/overlay so PcmPreRollBuffer replays every syllable cleanly
+        val useGrammar = mode != RecognitionEngineMode.VOSK_OPEN
+        val session = voskRecognizer.createSession(useGrammar = useGrammar) { partial ->
+            serviceScope.launch {
+                AliaServiceState.updateState { it.copy(lastHeardText = partial) }
+                siriOverlay.updateListening(partialText = partial)
+            }
+        }
+
+        if (!isFollowUp) {
+            wakeFeedbackHelper.playWakeChimeAndVibrate()
+        }
+        siriOverlay.showListening(partialText = if (isFollowUp) "Say choice or tap on screen..." else "Say a command...")
+
+        return if (session != null) {
+            try {
+                wakeWordEngine.captureCommandWithOpenMic(
+                    session = session,
+                    chimeGuardMs = 0L,
+                    replayPreRoll = !isFollowUp
+                )
+            } finally {
+                session.close()
+            }
+        } else {
+            emptyList()
+        }
+    }
+
+    private fun handleTappedClarification(index: Int) {
+        val options = AliaServiceState.state.value.clarificationOptions
+        val selected = options.getOrNull(index) ?: return
+        val reply = LocalIntentMatcher.dialClarificationOption(applicationContext, selected)
+        finishClarificationState("Selected ${selected.displayName}", reply, "call_clarified")
+    }
+
+    private fun cancelPendingClarification() {
+        finishClarificationState("Cancelled", "Call cancelled.", "call_cancelled")
+    }
+
+    private fun finishClarificationState(heard: String, reply: String, intentLabel: String) {
+        AliaServiceState.updateState {
+            it.copy(
+                lastHeardText = heard,
+                lastResponseText = reply,
+                selectedIntentLabel = intentLabel,
+                clarificationPrompt = "",
+                clarificationOptions = emptyList()
+            )
+        }
+        siriOverlay.showResult(heard, reply)
+        wakeFeedbackHelper.speakOffline(reply)
+    }
+
+    private fun returnToWakeListening(keepClarificationCard: Boolean = false) {
+        wakeWordEngine.clearCommandPending()
+        if (wakeWordEngine.isLoopActive()) {
+            updateNotificationText("Alia is listening... Tap to open")
+            AliaServiceState.updateState {
+                it.copy(
+                    isServiceRunning = true,
+                    phase = if (keepClarificationCard) ListeningPhase.NEEDS_CLARIFICATION else ListeningPhase.WAKE_LISTENING
+                )
+            }
+        } else if (!AliaServiceState.state.value.stoppedByNotificationSwipe) {
+            startWakeWordLoop()
         }
     }
 
@@ -281,7 +504,6 @@ class AliaListeningService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
         )
 
-        // When user swipes away notification on Android 13/14+, stop listening and explain in UI
         val swipeDeleteIntent = PendingIntent.getService(
             this,
             1,
@@ -336,6 +558,11 @@ class AliaListeningService : Service() {
         private const val NOTIFICATION_ID = 1001
         private const val ACTION_STOP_BY_SWIPE = "com.alia.assistant.STOP_BY_SWIPE"
         private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
+        private const val ACTION_RELOAD_SENSITIVITY = "com.alia.assistant.RELOAD_SENSITIVITY"
+        private const val ACTION_RESET_CALIBRATION = "com.alia.assistant.RESET_CALIBRATION"
+        private const val ACTION_SELECT_CLARIFICATION = "com.alia.assistant.SELECT_CLARIFICATION"
+        private const val ACTION_CANCEL_CLARIFICATION = "com.alia.assistant.CANCEL_CLARIFICATION"
+        private const val EXTRA_OPTION_INDEX = "option_index"
 
         fun start(context: Context) {
             runCatching {
@@ -348,6 +575,43 @@ class AliaListeningService : Service() {
             runCatching {
                 val intent = Intent(context, AliaListeningService::class.java).apply {
                     action = ACTION_TEST_WAKE_WORD
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun reloadSensitivity(context: Context) {
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_RELOAD_SENSITIVITY
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun resetCalibrationCounters(context: Context) {
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_RESET_CALIBRATION
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun selectClarificationOption(context: Context, index: Int) {
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_SELECT_CLARIFICATION
+                    putExtra(EXTRA_OPTION_INDEX, index)
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun cancelClarification(context: Context) {
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_CANCEL_CLARIFICATION
                 }
                 ContextCompat.startForegroundService(context, intent)
             }

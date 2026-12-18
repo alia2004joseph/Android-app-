@@ -53,6 +53,10 @@ class WakeFeedbackHelper(private val context: Context) {
         }
     }
 
+    fun stopSpeaking() {
+        runCatching { tts?.stop() }
+    }
+
     private fun vibrateBriefly() {
         runCatching {
             val effect = VibrationEffect.createOneShot(35L, VibrationEffect.DEFAULT_AMPLITUDE)
@@ -72,7 +76,7 @@ class WakeFeedbackHelper(private val context: Context) {
             val totalSamples = (sampleRate * 0.09).toInt() // Crisp 90ms chime so it never overlaps speech
             val buffer = ShortArray(totalSamples)
 
-            val freq = 880.0 // Crisp A5 chime
+            val freq = 880.0
             for (i in 0 until totalSamples) {
                 val env = sin(PI * i / totalSamples)
                 val wave = sin(2.0 * PI * freq * i / sampleRate)

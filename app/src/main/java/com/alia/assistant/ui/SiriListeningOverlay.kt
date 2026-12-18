@@ -20,10 +20,6 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.alia.assistant.MainActivity
 
-/**
- * Displays a sleek, glowing violet listening pill over any app when "Hey Alia"
- * is detected (if the user enabled "Display over other apps" in Settings).
- */
 class SiriListeningOverlay(private val context: Context) {
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -59,7 +55,7 @@ class SiriListeningOverlay(private val context: Context) {
             if (rootView == null) return@post
             titleView?.text = heard
             subtitleView?.text = reply
-            mainHandler.postDelayed(autoDismissRunnable, 2200L)
+            mainHandler.postDelayed(autoDismissRunnable, 2600L)
         }
     }
 

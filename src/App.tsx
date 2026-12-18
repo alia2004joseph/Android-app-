@@ -10,25 +10,36 @@ import {
 import { AndroidPhoneSimulator } from './components/AndroidPhoneSimulator';
 import { KotlinStudioPanel } from './components/KotlinStudioPanel';
 import { ANDROID_PROJECT_FILES } from './data/androidProjectFiles';
-import { matchLocalIntent, OFFLINE_CONTACTS } from './data/localIntentMatcher';
+import {
+  matchLocalIntent,
+  OFFLINE_CONTACTS,
+  resolveClarificationText,
+} from './data/localIntentMatcher';
 import {
   AlarmRecord,
   BatteryChecklistState,
   BatteryStepKey,
+  ClarificationOption,
+  ContactAlias,
   InteractionEntry,
   ListeningPhase,
   PermissionsState,
+  RecognitionEngineMode,
+  WakeSensitivityPreset,
 } from './types/alia';
 
 type WorkspaceSection = 'source' | 'permissions' | 'battery';
 
-const STORAGE_KEY = 'alia_simulator_state_v1';
+const STORAGE_KEY = 'alia_simulator_state_v2';
 
 interface PersistedState {
   permissions: PermissionsState;
   batteryChecklist: BatteryChecklistState;
   alarms: AlarmRecord[];
   flashlightOn: boolean;
+  sensitivityPreset: WakeSensitivityPreset;
+  engineMode: RecognitionEngineMode;
+  aliases: ContactAlias[];
 }
 
 const DEFAULT_PERSISTED: PersistedState = {
@@ -47,6 +58,9 @@ const DEFAULT_PERSISTED: PersistedState = {
   },
   alarms: [],
   flashlightOn: false,
+  sensitivityPreset: 'balanced',
+  engineMode: 'vosk_grammar',
+  aliases: [],
 };
 
 function loadPersistedState(): PersistedState {
@@ -59,6 +73,9 @@ function loadPersistedState(): PersistedState {
       batteryChecklist: { ...DEFAULT_PERSISTED.batteryChecklist, ...parsed.batteryChecklist },
       alarms: Array.isArray(parsed.alarms) ? parsed.alarms : [],
       flashlightOn: Boolean(parsed.flashlightOn),
+      sensitivityPreset: parsed.sensitivityPreset ?? 'balanced',
+      engineMode: parsed.engineMode ?? 'vosk_grammar',
+      aliases: Array.isArray(parsed.aliases) ? parsed.aliases : [],
     };
   } catch {
     return DEFAULT_PERSISTED;
@@ -74,6 +91,11 @@ export default function App() {
   );
   const [alarms, setAlarms] = useState<AlarmRecord[]>(initial.alarms);
   const [flashlightOn, setFlashlightOn] = useState<boolean>(initial.flashlightOn);
+  const [sensitivityPreset, setSensitivityPreset] = useState<WakeSensitivityPreset>(
+    initial.sensitivityPreset,
+  );
+  const [engineMode, setEngineMode] = useState<RecognitionEngineMode>(initial.engineMode);
+  const [aliases, setAliases] = useState<ContactAlias[]>(initial.aliases);
 
   const [phase, setPhase] = useState<ListeningPhase>(
     initial.permissions.recordAudio ? 'wake_listening' : 'needs_mic_permission',
@@ -81,10 +103,13 @@ export default function App() {
   const [notificationPresent, setNotificationPresent] = useState<boolean>(
     initial.permissions.recordAudio,
   );
-  const [secondsLeft, setSecondsLeft] = useState<number>(0);
   const [screenLocked, setScreenLocked] = useState<boolean>(false);
   const [lastHeard, setLastHeard] = useState<string>('');
   const [lastResponse, setLastResponse] = useState<string>('');
+  const [selectedIntentLabel, setSelectedIntentLabel] = useState<string>('');
+  const [clarificationPrompt, setClarificationPrompt] = useState<string>('');
+  const [clarificationOptions, setClarificationOptions] = useState<ClarificationOption[]>([]);
+  const [wakeHits, setWakeHits] = useState<number>(0);
   const [history, setHistory] = useState<InteractionEntry[]>([]);
 
   const [pendingPermissionPrompt, setPendingPermissionPrompt] = useState<
@@ -107,7 +132,6 @@ export default function App() {
   const rightPanelRef = useRef<HTMLDivElement | null>(null);
   const simulatorRef = useRef<HTMLDivElement | null>(null);
 
-  // Persist simulator progress in localStorage
   useEffect(() => {
     try {
       const payload: PersistedState = {
@@ -115,25 +139,27 @@ export default function App() {
         batteryChecklist,
         alarms,
         flashlightOn,
+        sensitivityPreset,
+        engineMode,
+        aliases,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Storage unavailable
     }
-  }, [permissions, batteryChecklist, alarms, flashlightOn]);
+  }, [permissions, batteryChecklist, alarms, flashlightOn, sensitivityPreset, engineMode, aliases]);
 
-  // Clear 5-second countdown timer on unmount
   useEffect(() => {
     return () => {
       if (windowTimerRef.current !== null) {
-        window.clearInterval(windowTimerRef.current);
+        window.clearTimeout(windowTimerRef.current);
       }
     };
   }, []);
 
   const clearCommandTimer = () => {
     if (windowTimerRef.current !== null) {
-      window.clearInterval(windowTimerRef.current);
+      window.clearTimeout(windowTimerRef.current);
       windowTimerRef.current = null;
     }
   };
@@ -142,6 +168,7 @@ export default function App() {
     heard: string,
     response: string,
     actionType: InteractionEntry['actionType'],
+    intentLabel?: string,
   ) => {
     const nowLabel = new Date().toLocaleTimeString([], {
       hour: '2-digit',
@@ -154,6 +181,7 @@ export default function App() {
         timestamp: nowLabel,
         heard,
         response,
+        intentLabel,
         actionType,
       },
       ...prev.slice(0, 14),
@@ -174,25 +202,24 @@ export default function App() {
 
   const playSimulatorChime = () => {
     try {
-      const AudioCtx = window.AudioContext || (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       if (!AudioCtx) return;
       const ctx = new AudioCtx();
       const now = ctx.currentTime;
-      [587.33, 880].forEach((freq, idx) => {
-        const osc = ctx.createOscillator();
-        const gain = ctx.createGain();
-        osc.type = 'sine';
-        osc.frequency.value = freq;
-        const start = now + idx * 0.1;
-        gain.gain.setValueAtTime(0.0001, start);
-        gain.gain.exponentialRampToValueAtTime(0.12, start + 0.03);
-        gain.gain.exponentialRampToValueAtTime(0.0001, start + 0.12);
-        osc.connect(gain);
-        gain.connect(ctx.destination);
-        osc.start(start);
-        osc.stop(start + 0.13);
-      });
-      window.setTimeout(() => void ctx.close().catch(() => {}), 450);
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.value = 880;
+      gain.gain.setValueAtTime(0.0001, now);
+      gain.gain.exponentialRampToValueAtTime(0.12, now + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + 0.1);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now);
+      osc.stop(now + 0.11);
+      window.setTimeout(() => void ctx.close().catch(() => {}), 300);
     } catch {
       // AudioContext unavailable or blocked
     }
@@ -204,44 +231,88 @@ export default function App() {
     playSimulatorChime();
     clearCommandTimer();
     setNotificationPresent(true);
+    setWakeHits((prev) => prev + 1);
     setPhase('command_window');
-    setSecondsLeft(10);
     setLastHeard('Listening for command...');
     setLastResponse('');
+    setClarificationPrompt('');
+    setClarificationOptions([]);
 
-    let remaining = 10;
-    windowTimerRef.current = window.setInterval(() => {
-      remaining -= 1;
-      if (remaining <= 0) {
-        clearCommandTimer();
-        setSecondsLeft(0);
-        setPhase((current) => (current === 'command_window' ? 'wake_listening' : current));
-        setLastHeard((prev) =>
-          prev === 'Listening for command...' ? 'No command heard' : prev,
-        );
-        setLastResponse((prev) => prev || 'Returned to low-power wake-word standby.');
-      } else {
-        setSecondsLeft(remaining);
-      }
-    }, 1000);
+    windowTimerRef.current = window.setTimeout(() => {
+      setPhase((current) => (current === 'command_window' ? 'wake_listening' : current));
+      setLastHeard((prev) =>
+        prev === 'Listening for command...' ? 'No command heard' : prev,
+      );
+      setLastResponse((prev) => prev || 'Returned to low-power wake-word standby.');
+    }, 10000);
   }, [permissions.recordAudio]);
+
+  const handleSaveAlias = useCallback((spokenAlias: string, targetName: string) => {
+    setAliases((prev) => [
+      ...prev.filter((a) => a.spokenAlias.toLowerCase() !== spokenAlias.toLowerCase()),
+      { spokenAlias, targetName },
+    ]);
+  }, []);
+
+  const handleRemoveAlias = useCallback((spokenAlias: string) => {
+    setAliases((prev) =>
+      prev.filter((a) => a.spokenAlias.toLowerCase() !== spokenAlias.toLowerCase()),
+    );
+  }, []);
+
+  const handleSelectClarification = useCallback(
+    (opt: ClarificationOption) => {
+      const msg = `Calling ${opt.displayName} (${opt.phoneLabel})`;
+      setClarificationPrompt('');
+      setClarificationOptions([]);
+      setSelectedIntentLabel('call_clarified');
+      setLastHeard(`Selected ${opt.displayName}`);
+      setLastResponse(msg);
+      setActiveCallPreview({ name: opt.displayName, phone: opt.rawNumber });
+      setPhase(notificationPresent ? 'wake_listening' : 'paused');
+      appendLog(opt.displayName, msg, 'call_clarification', 'call_clarified');
+    },
+    [notificationPresent],
+  );
+
+  const handleCancelClarification = useCallback(() => {
+    setClarificationPrompt('');
+    setClarificationOptions([]);
+    setSelectedIntentLabel('call_cancelled');
+    setLastResponse('Call cancelled.');
+    setPhase(notificationPresent ? 'wake_listening' : 'paused');
+  }, [notificationPresent]);
 
   const executeMatchedCommand = useCallback(
     (phrase: string, currentPermissions: PermissionsState) => {
       clearCommandTimer();
-      setSecondsLeft(0);
       setLastHeard(phrase);
 
-      const intent = matchLocalIntent(phrase, OFFLINE_CONTACTS);
+      if (clarificationOptions.length > 0) {
+        const reply = resolveClarificationText(phrase, clarificationOptions);
+        if (reply.action === 'selected') {
+          handleSelectClarification(reply.option);
+          return;
+        }
+        if (reply.action === 'cancelled') {
+          handleCancelClarification();
+          return;
+        }
+      }
+
+      setClarificationPrompt('');
+      setClarificationOptions([]);
+      const intent = matchLocalIntent(phrase, OFFLINE_CONTACTS, aliases);
+      setSelectedIntentLabel(intent.intentLabel);
 
       switch (intent.kind) {
         case 'flashlight': {
           const nextState = intent.enabled === 'toggle' ? !flashlightOn : intent.enabled;
           setFlashlightOn(nextState);
-          const msg = nextState ? 'Flashlight turned on' : 'Flashlight turned off';
+          const msg = nextState ? 'Lights turned on' : 'Lights turned off';
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, nextState ? 'flashlight_on' : 'flashlight_off');
+          appendLog(phrase, msg, nextState ? 'flashlight_on' : 'flashlight_off', intent.intentLabel);
           break;
         }
 
@@ -253,7 +324,7 @@ export default function App() {
           const msg = `It is ${formattedTime}`;
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'time');
+          appendLog(phrase, msg, 'time', intent.intentLabel);
           break;
         }
 
@@ -266,7 +337,7 @@ export default function App() {
           const msg = `Today is ${formattedDate}`;
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'date');
+          appendLog(phrase, msg, 'date', intent.intentLabel);
           break;
         }
 
@@ -274,7 +345,7 @@ export default function App() {
           const msg = 'Battery is at 88%';
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'battery');
+          appendLog(phrase, msg, 'battery', intent.intentLabel);
           break;
         }
 
@@ -289,7 +360,7 @@ export default function App() {
                   : 'Media volume unmuted';
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'volume');
+          appendLog(phrase, msg, 'volume', intent.intentLabel);
           break;
         }
 
@@ -297,22 +368,31 @@ export default function App() {
           const msg = `Timer started for ${intent.label}`;
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'timer');
+          appendLog(phrase, msg, 'timer', intent.intentLabel);
           break;
         }
 
         case 'math': {
-          const msg = `${intent.expression} equals ${intent.result}`;
+          const msg = `The answer is ${intent.result}`;
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'math');
+          appendLog(phrase, msg, 'math', intent.intentLabel);
+          break;
+        }
+
+        case 'teach_alias': {
+          handleSaveAlias(intent.spokenAlias, intent.targetName);
+          const msg = `Got it. When you say ${intent.spokenAlias}, I will match ${intent.targetName}.`;
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'teach_alias', intent.intentLabel);
           break;
         }
 
         case 'greeting': {
           setLastResponse(intent.reply);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, intent.reply, 'greeting');
+          appendLog(phrase, intent.reply, 'greeting', intent.intentLabel);
           break;
         }
 
@@ -327,21 +407,29 @@ export default function App() {
               phrase,
               'Prompted READ_CONTACTS + CALL_PHONE just-in-time',
               'permission_required',
+              intent.intentLabel,
             );
             return;
           }
 
-          if (intent.contact) {
-            const msg = `Calling ${intent.contact.name} (${intent.contact.phone})`;
+          if (intent.resolution.kind === 'direct') {
+            const { contact, phone } = intent.resolution;
+            const msg = `Calling ${contact.name} (${phone.label})`;
             setLastResponse(msg);
-            setActiveCallPreview({ name: intent.contact.name, phone: intent.contact.phone });
+            setActiveCallPreview({ name: contact.name, phone: phone.number });
             setPhase(notificationPresent ? 'wake_listening' : 'paused');
-            appendLog(phrase, msg, 'call');
+            appendLog(phrase, msg, 'call', intent.intentLabel);
+          } else if (intent.resolution.kind === 'clarify') {
+            setClarificationPrompt(intent.resolution.prompt);
+            setClarificationOptions(intent.resolution.options);
+            setLastResponse(intent.resolution.prompt);
+            setPhase('needs_clarification');
+            appendLog(phrase, intent.resolution.prompt, 'call_clarification', intent.intentLabel);
           } else {
-            const msg = `No local contact found for "${intent.contactQuery}".`;
+            const msg = `I could not find a contact matching "${intent.contactQuery}". Please repeat or teach a nickname.`;
             setLastResponse(msg);
             setPhase(notificationPresent ? 'wake_listening' : 'paused');
-            appendLog(phrase, msg, 'call');
+            appendLog(phrase, msg, 'call', intent.intentLabel);
           }
           break;
         }
@@ -351,7 +439,7 @@ export default function App() {
           setLastResponse(msg);
           setActiveAppPreview({ name: intent.appName, packageName: intent.packageName });
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'open_app');
+          appendLog(phrase, msg, 'open_app', intent.intentLabel);
           break;
         }
 
@@ -364,6 +452,7 @@ export default function App() {
               phrase,
               'Prompted SCHEDULE_EXACT_ALARM just-in-time',
               'permission_required',
+              intent.intentLabel,
             );
             return;
           }
@@ -376,23 +465,31 @@ export default function App() {
             enabled: true,
           };
           setAlarms((prev) => [newAlarm, ...prev]);
-          const msg = `Offline alarm set for ${intent.timeLabel}`;
+          const msg = `Alarm set for ${intent.timeLabel}`;
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'set_alarm');
+          appendLog(phrase, msg, 'set_alarm', intent.intentLabel);
           break;
         }
 
         case 'unknown': {
-          const msg = `No local match for "${intent.rawText}". Try "Lights on", "Battery level", or "Set timer for 5 minutes".`;
+          const msg = `Heard "${intent.rawText}" — try "Lights on", "Battery level", "Set timer for 5 minutes", or "Call Mom".`;
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'unknown');
+          appendLog(phrase, msg, 'unknown', intent.intentLabel);
           break;
         }
       }
     },
-    [flashlightOn, notificationPresent],
+    [
+      aliases,
+      clarificationOptions,
+      flashlightOn,
+      handleCancelClarification,
+      handleSaveAlias,
+      handleSelectClarification,
+      notificationPresent,
+    ],
   );
 
   const handleSubmitVoicePhrase = (phrase: string) => {
@@ -436,7 +533,6 @@ export default function App() {
 
   const handleSwipeAwayNotification = () => {
     clearCommandTimer();
-    setSecondsLeft(0);
     setNotificationPresent(false);
     setPhase('stopped_by_swipe');
     setLastResponse('Listening stopped because the foreground notification was swiped away.');
@@ -462,12 +558,18 @@ export default function App() {
     setBatteryChecklist(DEFAULT_PERSISTED.batteryChecklist);
     setAlarms([]);
     setFlashlightOn(false);
+    setSensitivityPreset('balanced');
+    setEngineMode('vosk_grammar');
+    setAliases([]);
     setNotificationPresent(false);
     setPhase('needs_mic_permission');
-    setSecondsLeft(0);
     setScreenLocked(false);
     setLastHeard('');
     setLastResponse('');
+    setSelectedIntentLabel('');
+    setClarificationPrompt('');
+    setClarificationOptions([]);
+    setWakeHits(0);
     setHistory([]);
     setPendingPermissionPrompt(null);
     setPendingCommandTranscript(null);
@@ -512,10 +614,8 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-[#090611] text-[#F3F0FF]">
-      {/* Strict 3-Zone Top Bar Contract */}
       <header className="border-b border-[#261D40] bg-[#0B0714]/90 backdrop-blur-md">
         <div className="mx-auto flex max-w-[1380px] items-center justify-between gap-8 px-6 py-4">
-          {/* Zone 1: Single text wordmark */}
           <a
             href="#top"
             className="font-display text-xl font-bold tracking-tight text-[#F3F0FF] whitespace-nowrap shrink-0"
@@ -523,7 +623,6 @@ export default function App() {
             Alia
           </a>
 
-          {/* Zone 2: 4 concise single-line text links */}
           <nav className="hidden md:flex items-center gap-7 text-sm font-medium text-[#A69CC4]">
             <button
               type="button"
@@ -555,7 +654,6 @@ export default function App() {
             </button>
           </nav>
 
-          {/* Zone 3: 1 primary CTA */}
           <div className="shrink-0">
             <button
               type="button"
@@ -570,17 +668,15 @@ export default function App() {
         </div>
       </header>
 
-      {/* Main Content Workspace */}
       <main id="top" className="mx-auto max-w-[1380px] px-6 py-8">
-        {/* Clean Editorial Intro Row */}
         <section className="mb-8 flex flex-wrap items-end justify-between gap-6 border-b border-[#261D40] pb-6">
           <div className="max-w-2xl">
             <h1 className="font-display text-3xl font-bold tracking-tight text-[#F3F0FF] sm:text-4xl [text-wrap:balance]">
               Offline Android Voice Assistant in Kotlin &amp; Jetpack Compose
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-[#A69CC4]">
-              Zero internet permission · Sherpa-ONNX &ldquo;Alia&rdquo; / &ldquo;Hey Alia&rdquo;
-              wake-word loop · Chime + Siri-style glow · Seamless offline Vosk voice execution.
+              Zero internet permission · Sherpa-ONNX Pre-Roll + Calibrated Wake · Vosk Grammar &amp;
+              Android On-Device · Smart Contact Resolver &amp; Nicknames.
             </p>
           </div>
 
@@ -594,20 +690,24 @@ export default function App() {
           </button>
         </section>
 
-        {/* Two-Column Balanced Workspace */}
         <div className="grid grid-cols-1 items-start gap-10 lg:grid-cols-[410px_1fr]">
-          {/* Left Column: Live Interactive Android Simulator */}
           <div ref={simulatorRef} className="w-full">
             <AndroidPhoneSimulator
               permissions={permissions}
               phase={phase}
-              secondsLeft={secondsLeft}
               notificationPresent={notificationPresent}
               screenLocked={screenLocked}
               flashlightOn={flashlightOn}
               alarms={alarms}
               lastHeard={lastHeard}
               lastResponse={lastResponse}
+              selectedIntentLabel={selectedIntentLabel}
+              sensitivityPreset={sensitivityPreset}
+              engineMode={engineMode}
+              aliases={aliases}
+              clarificationPrompt={clarificationPrompt}
+              clarificationOptions={clarificationOptions}
+              wakeHits={wakeHits}
               history={history}
               batteryChecklist={batteryChecklist}
               pendingPermissionPrompt={pendingPermissionPrompt}
@@ -618,6 +718,12 @@ export default function App() {
               onResolvePendingPermission={handleResolvePendingPermission}
               onTriggerWakeWord={handleTriggerWakeWord}
               onSubmitVoicePhrase={handleSubmitVoicePhrase}
+              onSelectClarification={handleSelectClarification}
+              onCancelClarification={handleCancelClarification}
+              onChangeSensitivity={setSensitivityPreset}
+              onChangeEngineMode={setEngineMode}
+              onSaveAlias={handleSaveAlias}
+              onRemoveAlias={handleRemoveAlias}
               onSwipeAwayNotification={handleSwipeAwayNotification}
               onResumeService={handleResumeService}
               onToggleScreenLock={() => setScreenLocked((prev) => !prev)}
@@ -633,9 +739,7 @@ export default function App() {
             />
           </div>
 
-          {/* Right Column: Kotlin Project Studio & Architecture Audits */}
           <div ref={rightPanelRef} className="min-w-0 space-y-6">
-            {/* Workspace Mode Switcher */}
             <div className="flex flex-wrap items-center justify-between gap-4">
               <div className="inline-flex items-center gap-1 rounded-xl border border-[#261D40] bg-[#120C22] p-1">
                 <button
@@ -704,7 +808,7 @@ export default function App() {
                         tools:node=&quot;remove&quot;
                       </code>{' '}
                       so no third-party AAR manifest can merge internet permission into your APK.
-                      Proves voice never leaves the device.
+                      Proves voice and contacts never leave the device.
                     </p>
                   </div>
 
@@ -724,7 +828,8 @@ export default function App() {
                     </span>
                     <p className="text-xs leading-relaxed text-[#D6CEEE]">
                       Deferred until the user speaks a calling intent such as &ldquo;Call
-                      Mom&rdquo;. Never requested during onboarding.
+                      Joseph&rdquo;. Ambiguous names prompt for confirmation instead of blind
+                      dialing.
                     </p>
                   </div>
 
@@ -744,16 +849,13 @@ export default function App() {
 
                   <div className="grid grid-cols-1 gap-2 p-4 sm:grid-cols-[220px_1fr]">
                     <span className="font-mono-tabular text-xs font-semibold text-[#A69CC4]">
-                      Location / Camera / SMS
+                      App Launching (&lt;queries&gt;)
                     </span>
                     <p className="text-xs leading-relaxed text-[#D6CEEE]">
-                      Never declared in{' '}
-                      <code className="font-mono-tabular text-violet-300">AndroidManifest.xml</code>
-                      . Flashlight uses{' '}
-                      <code className="font-mono-tabular text-violet-300">
-                        CameraManager.setTorchMode
-                      </code>{' '}
-                      which needs zero camera permission.
+                      Uses explicit Android 11+{' '}
+                      <code className="font-mono-tabular text-violet-300">&lt;queries&gt;</code>{' '}
+                      package &amp; category entries instead of{' '}
+                      <code className="font-mono-tabular text-violet-300">QUERY_ALL_PACKAGES</code>.
                     </p>
                   </div>
                 </div>
@@ -770,7 +872,8 @@ export default function App() {
                     </h2>
                     <p className="mt-1 text-sm text-[#A69CC4]">
                       HiOS, XOS, and Phone Master kill unwhitelisted background apps around 2:00 AM.
-                      Alia combines a low-CPU foreground architecture with a 3-step setup screen.
+                      Alia combines a low-CPU foreground architecture, boot recovery, and a 3-step
+                      setup screen.
                     </p>
                   </div>
                 </div>
@@ -779,51 +882,29 @@ export default function App() {
                   <div className="rounded-xl border border-[#261D40] bg-[#0D0819] p-4">
                     <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F0FF]">
                       <Smartphone className="h-4 w-4 text-violet-400" />
-                      <span>Two-Stage Audio Budget</span>
+                      <span>Pre-Roll Zero-Clip Capture</span>
                     </div>
                     <p className="mt-2 text-xs leading-relaxed text-[#D6CEEE]">
-                      Alia never keeps full speech recognition running continuously and never holds
-                      a screen wakelock. Sherpa-ONNX Keyword Spotting runs at minimal CPU until{' '}
-                      <code className="font-mono-tabular text-violet-300">
-                        onWakeWordDetected()
-                      </code>
-                      , plays a wake chime + vibration, shows the floating violet overlay, runs Vosk
-                      for up to 10 seconds (stopping immediately once you speak), then sleeps
-                      (~2–5% battery/day).
+                      A rolling 1.5s RAM buffer (<code className="font-mono-tabular text-violet-300">PcmPreRollBuffer</code>)
+                      captures rapid follow-up words spoken right after &ldquo;Hey Alia&rdquo; and
+                      replays them into the pre-initialized Vosk grammar session without reopening
+                      the microphone.
                     </p>
                   </div>
 
                   <div className="rounded-xl border border-[#261D40] bg-[#0D0819] p-4">
                     <div className="flex items-center gap-2 text-sm font-semibold text-[#F3F0FF]">
                       <ShieldCheck className="h-4 w-4 text-emerald-400" />
-                      <span>START_STICKY &amp; Swipe Transparency</span>
+                      <span>Boot Resume &amp; Mic Recovery</span>
                     </div>
                     <p className="mt-2 text-xs leading-relaxed text-[#D6CEEE]">
-                      <code className="font-mono-tabular text-violet-300">
-                        AliaListeningService
-                      </code>{' '}
-                      returns{' '}
-                      <code className="font-mono-tabular text-violet-300">START_STICKY</code> with
-                      the notification &ldquo;Alia is listening... Tap to open&rdquo;. An attached{' '}
-                      <code className="font-mono-tabular text-violet-300">deleteIntent</code> stops
-                      the service immediately if the user swipes the notification away.
+                      <code className="font-mono-tabular text-violet-300">AliaBootReceiver</code>{' '}
+                      restores wake listening after device reboot, and{' '}
+                      <code className="font-mono-tabular text-violet-300">WakeWordEngine</code>{' '}
+                      reopens <code className="font-mono-tabular text-violet-300">AudioRecord</code>{' '}
+                      automatically after phone calls or audio interruptions.
                     </p>
                   </div>
-                </div>
-
-                <div className="rounded-xl border border-[#261D40] bg-[#0D0819] p-4">
-                  <h3 className="text-sm font-semibold text-[#F3F0FF]">
-                    Zero-Account GitHub Actions APK Build
-                  </h3>
-                  <p className="mt-1.5 text-xs leading-relaxed text-[#D6CEEE]">
-                    No Picovoice company email or AccessKey is required. The included{' '}
-                    <code className="font-mono-tabular text-violet-300">
-                      .github/workflows/build-apk.yml
-                    </code>{' '}
-                    automatically downloads the open-source Sherpa-ONNX 3.3M wake-word model (with{' '}
-                    <code className="font-mono-tabular text-violet-300">HEY ALIA</code> tokenized)
-                    and the offline Vosk English model when you push to GitHub.
-                  </p>
                 </div>
               </div>
             )}

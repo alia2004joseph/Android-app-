@@ -12,11 +12,17 @@ export type ListeningPhase =
   | 'needs_mic_permission'
   | 'wake_listening'
   | 'command_window'
+  | 'processing'
+  | 'needs_clarification'
   | 'executing'
   | 'stopped_by_swipe'
   | 'paused';
 
-export type HandsetTab = 'assistant' | 'commands' | 'settings';
+export type HandsetTab = 'assistant' | 'commands' | 'voice' | 'settings';
+
+export type WakeSensitivityPreset = 'quiet' | 'balanced' | 'noisy';
+
+export type RecognitionEngineMode = 'vosk_grammar' | 'vosk_open' | 'android_on_device';
 
 export type BatteryStepKey =
   | 'batteryOptimizationUnrestricted'
@@ -25,11 +31,28 @@ export type BatteryStepKey =
 
 export type BatteryChecklistState = Record<BatteryStepKey, boolean>;
 
+export interface PhoneNumberEntry {
+  number: string;
+  label: string;
+}
+
 export interface ContactRecord {
   id: string;
   name: string;
-  phone: string;
-  label: string;
+  phones: PhoneNumberEntry[];
+}
+
+export interface ContactAlias {
+  spokenAlias: string;
+  targetName: string;
+}
+
+export interface ClarificationOption {
+  id: string;
+  displayName: string;
+  phoneLabel: string;
+  maskedNumber: string;
+  rawNumber: string;
 }
 
 export interface AlarmRecord {
@@ -45,6 +68,7 @@ export interface InteractionEntry {
   timestamp: string;
   heard: string;
   response: string;
+  intentLabel?: string;
   actionType:
     | 'flashlight_on'
     | 'flashlight_off'
@@ -56,6 +80,8 @@ export interface InteractionEntry {
     | 'math'
     | 'greeting'
     | 'call'
+    | 'call_clarification'
+    | 'teach_alias'
     | 'open_app'
     | 'set_alarm'
     | 'permission_required'
