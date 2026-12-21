@@ -44,6 +44,9 @@ enum class AppTarget(val displayName: String) {
     PHONE("Phone")
 }
 
+enum class MusicControlAction { PAUSE, RESUME, STOP, NEXT, PREVIOUS }
+enum class BrightnessMode { UP, DOWN, MAX, MIN, SET_PERCENT }
+
 sealed class ParsedIntent(val intentLabel: String) {
     data class Flashlight(val enabled: Boolean?) : ParsedIntent(
         when (enabled) {
@@ -56,6 +59,9 @@ sealed class ParsedIntent(val intentLabel: String) {
     data object DateQuery : ParsedIntent("get_date")
     data object Battery : ParsedIntent("get_battery")
     data class Volume(val action: VolumeAction) : ParsedIntent("volume_${action.name.lowercase()}")
+    data class Brightness(val mode: BrightnessMode, val percent: Int? = null) : ParsedIntent("brightness_${mode.name.lowercase()}")
+    data class PlayMusic(val query: String, val appHint: String? = null) : ParsedIntent("play_music")
+    data class MusicControl(val action: MusicControlAction) : ParsedIntent("music_${action.name.lowercase()}")
     data class Timer(val seconds: Int, val label: String) : ParsedIntent("set_timer")
     data class MathQuery(val expression: String, val formattedAnswer: String) : ParsedIntent("offline_math")
     data class TeachAlias(val spokenAlias: String, val targetName: String) : ParsedIntent("teach_contact_alias")
@@ -82,7 +88,8 @@ object LocalIntentMatcher {
         val phoneLabel: String,
         val maskedNumber: String,
         val rawNumber: String,
-        val packageName: String? = null
+        val packageName: String? = null,
+        val trackUri: String? = null
     )
 
     data class ExecutionReport(
@@ -234,6 +241,59 @@ object LocalIntentMatcher {
         }
         if (lower.contains("volume down") || lower.contains("quieter") || lower.contains("softer") || lower.contains("decrease volume") || lower.contains("lower volume") || lower.contains("turn down")) {
             return ParsedIntent.Volume(VolumeAction.DOWN)
+        }
+
+        // 4b. Screen Brightness ("increase brightness", "dim screen", "set brightness to 50 percent")
+        if (lower.contains("brightness") || lower.contains("dim screen") || lower.contains("dim the screen") || lower == "dim" || lower == "brighter" || lower == "darker") {
+            val pctMatch = Regex("""(\d{1,3})\s*(?:%|percent)?""").find(normalizeSpokenNumbers(lower))
+            return when {
+                pctMatch != null && lower.contains("brightness") -> {
+                    val pct = (pctMatch.groupValues[1].toIntOrNull() ?: 50).coerceIn(5, 100)
+                    ParsedIntent.Brightness(BrightnessMode.SET_PERCENT, pct)
+                }
+                lower.contains("max") || lower.contains("full") || lower.contains("highest") ->
+                    ParsedIntent.Brightness(BrightnessMode.MAX, 100)
+                lower.contains("min") || lower.contains("lowest") ->
+                    ParsedIntent.Brightness(BrightnessMode.MIN, 10)
+                lower.contains("up") || lower.contains("increase") || lower.contains("raise") || lower.contains("higher") || lower.contains("brighter") ->
+                    ParsedIntent.Brightness(BrightnessMode.UP)
+                else ->
+                    ParsedIntent.Brightness(BrightnessMode.DOWN)
+            }
+        }
+
+        // 4c. Music playback controls ("pause music", "resume", "next song", "previous song", "stop music")
+        if (Regex("""^(?:pause|pause\s+(?:the\s+)?(?:music|song|track|playback))$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.PAUSE)
+        }
+        if (Regex("""^(?:resume|continue|unpause)(?:\s+(?:the\s+)?(?:music|song|track|playback))?$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.RESUME)
+        }
+        if (Regex("""^(?:stop\s+(?:the\s+)?(?:music|song|track|playing|playback)|stop\s+playing)$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.STOP)
+        }
+        if (Regex("""^(?:next|skip)(?:\s+(?:the\s+)?(?:song|track|music))?$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.NEXT)
+        }
+        if (Regex("""^(?:previous|prev|last\s+song|previous\s+song|previous\s+track|back\s+song)$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.PREVIOUS)
+        }
+
+        // 4d. Music search & play ("play Kampala", "play Eddy Kenzo on Spotify")
+        val playAppMatch = Regex("""^play\s+(.+?)\s+(?:on|in|with|using)\s+(spotify|youtube\s+music|vlc|boomplay|samsung\s+music)$""", RegexOption.IGNORE_CASE).find(cleaned)
+        if (playAppMatch != null) {
+            val songQuery = playAppMatch.groupValues[1].trim()
+            val appHint = playAppMatch.groupValues[2].trim()
+            if (songQuery.isNotEmpty()) {
+                return ParsedIntent.PlayMusic(songQuery, appHint)
+            }
+        }
+        val playMatch = Regex("""^play\s+(?:the\s+song\s+|song\s+|track\s+|music\s+)?(.+)$""", RegexOption.IGNORE_CASE).find(cleaned)
+        if (playMatch != null) {
+            val songQuery = playMatch.groupValues[1].trim()
+            if (songQuery.isNotEmpty() && songQuery.lowercase(Locale.US) !in setOf("a game", "video")) {
+                return ParsedIntent.PlayMusic(songQuery, null)
+            }
         }
 
         // 5. Timers
@@ -395,6 +455,15 @@ object LocalIntentMatcher {
     }
 
     fun openClarificationOption(context: Context, option: ClarificationOption): String {
+        val uri = option.trackUri
+        if (!uri.isNullOrBlank()) {
+            return com.alia.assistant.media.AliaMusicPlayer.playSingleUri(
+                context = context,
+                uriString = uri,
+                title = option.displayName,
+                artist = option.phoneLabel
+            )
+        }
         val pkg = option.packageName
         if (!pkg.isNullOrBlank()) {
             return launchPackage(context, pkg, option.displayName)
@@ -411,7 +480,7 @@ object LocalIntentMatcher {
         if (Regex("""\b(no|cancel|stop|never mind|abort|wrong)\b""").containsMatchIn(lower)) {
             return ClarificationSelection.Cancelled
         }
-        if (options.size == 1 && Regex("""\b(yes|yeah|yep|correct|right|confirm|dial|open|launch)\b""").containsMatchIn(lower)) {
+        if (options.size == 1 && Regex("""\b(yes|yeah|yep|correct|right|confirm|dial|open|launch|play)\b""").containsMatchIn(lower)) {
             return ClarificationSelection.Selected(options[0])
         }
         if (Regex("""\b(third|3rd|option 3|option three)\b""").containsMatchIn(lower) && options.size >= 3) {
@@ -472,6 +541,18 @@ object LocalIntentMatcher {
                     VolumeAction.UNMUTE -> AudioManager.ADJUST_UNMUTE to "Media volume unmuted"
                 }
                 ExecutionReport(rawTranscript, adjustMediaVolume(context, dir, label), parsed.intentLabel, true)
+            }
+            is ParsedIntent.Brightness -> handleBrightness(context, rawTranscript, parsed)
+            is ParsedIntent.PlayMusic -> handlePlayMusic(context, rawTranscript, parsed)
+            is ParsedIntent.MusicControl -> {
+                val reply = when (parsed.action) {
+                    MusicControlAction.PAUSE -> com.alia.assistant.media.AliaMusicPlayer.pause(manual = true)
+                    MusicControlAction.RESUME -> com.alia.assistant.media.AliaMusicPlayer.resume()
+                    MusicControlAction.STOP -> com.alia.assistant.media.AliaMusicPlayer.stop()
+                    MusicControlAction.NEXT -> com.alia.assistant.media.AliaMusicPlayer.next(context)
+                    MusicControlAction.PREVIOUS -> com.alia.assistant.media.AliaMusicPlayer.previous(context)
+                }
+                ExecutionReport(rawTranscript, reply, parsed.intentLabel, true)
             }
             is ParsedIntent.Timer -> {
                 ExecutionReport(rawTranscript, startTimerIntent(context, parsed.seconds, parsed.label), parsed.intentLabel, true)
@@ -591,6 +672,120 @@ object LocalIntentMatcher {
             "Going home"
         }.getOrElse {
             "Unable to return to home screen"
+        }
+    }
+
+    private fun handleBrightness(
+        context: Context,
+        original: String,
+        parsed: ParsedIntent.Brightness
+    ): ExecutionReport {
+        if (!Settings.System.canWrite(context)) {
+            AliaServiceState.requestWriteSettingsPermission(original)
+            return ExecutionReport(
+                original,
+                "Please allow Modify system settings to change screen brightness.",
+                parsed.intentLabel,
+                true
+            )
+        }
+
+        return runCatching {
+            val resolver = context.contentResolver
+            val currentRaw = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128).coerceIn(0, 255)
+            val currentPct = ((currentRaw / 255f) * 100f).toInt().coerceIn(5, 100)
+            val targetPct = when (parsed.mode) {
+                BrightnessMode.SET_PERCENT -> (parsed.percent ?: currentPct).coerceIn(5, 100)
+                BrightnessMode.MAX -> 100
+                BrightnessMode.MIN -> 10
+                BrightnessMode.UP -> (currentPct + 20).coerceAtMost(100)
+                BrightnessMode.DOWN -> (currentPct - 20).coerceAtLeast(10)
+            }
+            val targetRaw = ((targetPct / 100f) * 255f).toInt().coerceIn(10, 255)
+            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, targetRaw)
+            ExecutionReport(original, "Brightness set to $targetPct percent", parsed.intentLabel, true)
+        }.getOrElse {
+            ExecutionReport(original, "Unable to change brightness on this device.", parsed.intentLabel, true)
+        }
+    }
+
+    private fun handlePlayMusic(
+        context: Context,
+        original: String,
+        parsed: ParsedIntent.PlayMusic
+    ): ExecutionReport {
+        // Explicit streaming/external music app request hands off directly via MEDIA_PLAY_FROM_SEARCH
+        if (!parsed.appHint.isNullOrBlank()) {
+            val reply = launchMusicAppSearch(context, parsed.query, parsed.appHint)
+            return ExecutionReport(original, reply, parsed.intentLabel, true)
+        }
+
+        if (!LocalMusicResolver.hasAudioPermission(context)) {
+            AliaServiceState.requestAudioLibraryPermission(original)
+            return ExecutionReport(
+                original,
+                "Please allow Music & Audio access so Alia can search songs saved on your phone.",
+                parsed.intentLabel,
+                true
+            )
+        }
+
+        val tracks = LocalMusicResolver.loadLocalSongs(context)
+        return when (val resolution = LocalMusicResolver.resolve(parsed.query, tracks)) {
+            is MusicResolution.DirectPlay -> {
+                val reply = com.alia.assistant.media.AliaMusicPlayer.playQueue(
+                    context = context,
+                    tracks = resolution.queue,
+                    startIndex = resolution.startIndex
+                )
+                ExecutionReport(original, reply, parsed.intentLabel, true)
+            }
+            is MusicResolution.NeedsClarification -> {
+                val options = resolution.candidates.map { cand ->
+                    ClarificationOption(
+                        id = "song_${cand.track.id}",
+                        displayName = cand.track.title,
+                        phoneLabel = cand.track.artist,
+                        maskedNumber = cand.track.album.ifBlank { "Local song" },
+                        rawNumber = "",
+                        trackUri = cand.track.contentUri
+                    )
+                }
+                ExecutionReport(
+                    heardText = original,
+                    replyText = resolution.prompt,
+                    intentLabel = "music_clarification",
+                    matchedAction = true,
+                    clarificationPrompt = resolution.prompt,
+                    clarificationOptions = options
+                )
+            }
+            is MusicResolution.NoMatch -> {
+                val reply = launchMusicAppSearch(context, parsed.query, null)
+                ExecutionReport(original, reply, parsed.intentLabel, true)
+            }
+        }
+    }
+
+    private fun launchMusicAppSearch(context: Context, query: String, appHint: String?): String {
+        val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+            putExtra(android.app.SearchManager.QUERY, query)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            when (appHint?.lowercase(Locale.US)) {
+                "spotify" -> setPackage("com.spotify.music")
+                "youtube music" -> setPackage("com.google.android.apps.youtube.music")
+                "vlc" -> setPackage("org.videolan.vlc")
+                "boomplay" -> setPackage("com.afmobi.boomplayer")
+                "samsung music" -> setPackage("com.sec.android.app.music")
+            }
+        }
+        val started = runCatching { context.startActivity(intent) }.isSuccess
+        return if (started) {
+            if (appHint != null) "Searching for $query in $appHint"
+            else "No local song matched; searching music apps for $query"
+        } else {
+            "I could not find \"$query\" on your phone or in a music app."
         }
     }
 

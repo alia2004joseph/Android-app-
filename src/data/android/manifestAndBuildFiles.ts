@@ -45,6 +45,17 @@ export const MANIFEST_AND_BUILD_FILES: AndroidProjectFile[] = [
     <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
 
+    <!-- Asked ONLY when user searches/plays local songs saved on the device -->
+    <uses-permission android:name="android.permission.READ_MEDIA_AUDIO" />
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
+
+    <!-- Asked ONLY when user adjusts screen brightness by voice (one-time Android Settings toggle) -->
+    <uses-permission
+        android:name="android.permission.WRITE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
     <!-- Opened by Step 1 of Battery Setup screen (Unrestricted / Don't optimize) -->
     <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />
 
@@ -89,6 +100,9 @@ export const MANIFEST_AND_BUILD_FILES: AndroidProjectFile[] = [
         <intent>
             <action android:name="android.intent.action.MAIN" />
             <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+        <intent>
+            <action android:name="android.media.action.MEDIA_PLAY_FROM_SEARCH" />
         </intent>
     </queries>
 
@@ -176,6 +190,15 @@ android {
                 keyAlias = keystoreProps.getProperty("keyAlias")
                 keyPassword = keystoreProps.getProperty("keyPassword")
             }
+        }
+    }
+
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = false
         }
     }
 
@@ -290,43 +313,78 @@ jobs:
           python3 -c "import tarfile; tarfile.open('kws-model.tar.bz2','r:bz2').extractall('app/src/main/assets/')"
           rm -rf kws-model.tar.bz2 app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01/test_wavs
 
-          # Pruned keyword list keeping both Hey Alia and solo Alia while dropping noisy LIA/LEA/ELIA triggers.
-          # Per-line #threshold is intentionally omitted so runtime Quiet/Balanced/Noisy calibration in WakeWordEngine controls sensitivity.
+          # Generate default + preset Sherpa-ONNX keyword files and export plain-text bpe_pieces.txt
+          # so Kotlin CustomWakeWordEncoder can tokenize user-typed phrases 100% offline with zero protobuf deps.
           python3 -m venv /tmp/alia-py
           /tmp/alia-py/bin/pip install --quiet sentencepiece
           /tmp/alia-py/bin/python - <<'PY'
-          import sentencepiece as spm
+          import os, sentencepiece as spm
 
           model_dir = 'app/src/main/assets/sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01'
           sp = spm.SentencePieceProcessor(model_file=f'{model_dir}/bpe.model')
           with open(f'{model_dir}/tokens.txt', encoding='utf-8') as f:
               sym = {line.split()[0] for line in f if line.strip()} - {'<blk>', '<sos/eos>', '<unk>'}
 
+          def encode_lines(groups):
+              lines = []
+              seen = set()
+              for phrases, manuals, score, tag in groups:
+                  for seq in [sp.encode(p, out_type=str) for p in phrases] + [m.split() for m in manuals]:
+                      joined = ' '.join(seq)
+                      if seq and all(t in sym for t in seq) and (joined, tag) not in seen:
+                          seen.add((joined, tag))
+                          lines.append(f'{joined} :{score} {tag}')
+              return '\\n'.join(lines) + '\\n'
+
           hey_phrases = ['HEY ALIA', 'HEY ALIYAH', 'HEY AALIYAH', 'HEY ALEA', 'HEY ALYA', 'HI ALIA', 'OK ALIA', 'HEY ALINA']
           hey_manual = ['▁HE Y ▁A L IA', '▁HE Y ▁A L I A', '▁HE Y ▁A LI Y A', '▁HE Y ▁A LE A']
           solo_phrases = ['ALIA', 'ALIYAH', 'AALIYAH', 'ALEA', 'ALYA']
           solo_manual = ['▁A L IA', '▁A L I A', '▁A LI Y A', '▁A LE A']
 
-          lines = []
-          seen = set()
+          presets = {
+              'keywords.txt': encode_lines([
+                  (hey_phrases, hey_manual, '2.0', '@HEY_ALIA'),
+                  (solo_phrases, solo_manual, '1.6', '@ALIA'),
+              ]),
+              'keywords_hey_alia.txt': encode_lines([
+                  (hey_phrases, hey_manual, '2.0', '@HEY_ALIA'),
+              ]),
+              'keywords_hey_nova.txt': encode_lines([
+                  (['HEY NOVA', 'HI NOVA', 'OK NOVA'], [], '2.0', '@HEY_NOVA'),
+              ]),
+              'keywords_hey_buddy.txt': encode_lines([
+                  (['HEY BUDDY', 'HI BUDDY', 'OK BUDDY'], [], '2.0', '@HEY_BUDDY'),
+              ]),
+              'keywords_hey_jarvis.txt': encode_lines([
+                  (['HEY JARVIS', 'HI JARVIS', 'OK JARVIS'], [], '2.0', '@HEY_JARVIS'),
+              ]),
+          }
+          for filename, content in presets.items():
+              assert content.strip(), f'Empty preset keyword file: {filename}'
+              with open(f'{model_dir}/{filename}', 'w', encoding='utf-8') as f:
+                  f.write(content)
+          print('Generated presets:', ', '.join(presets.keys()))
 
-          for seq in [sp.encode(p, out_type=str) for p in hey_phrases] + [m.split() for m in hey_manual]:
-              joined = ' '.join(seq)
-              if seq and all(t in sym for t in seq) and (joined, '@HEY_ALIA') not in seen:
-                  seen.add((joined, '@HEY_ALIA'))
-                  lines.append(f'{joined} :2.0 @HEY_ALIA')
+          # Export compact BPE piece/score table for offline pure-Kotlin custom wake-word tokenization
+          piece_lines = []
+          for idx in range(sp.get_piece_size()):
+              piece = sp.id_to_piece(idx)
+              if piece in sym:
+                  score = sp.get_score(idx)
+                  piece_lines.append(f'{piece}\\t{score:.6f}')
+          with open(f'{model_dir}/bpe_pieces.txt', 'w', encoding='utf-8') as f:
+              f.write('\\n'.join(piece_lines) + '\\n')
+          print(f'Exported {len(piece_lines)} BPE pieces to bpe_pieces.txt')
 
-          for seq in [sp.encode(p, out_type=str) for p in solo_phrases] + [m.split() for m in solo_manual]:
-              joined = ' '.join(seq)
-              if seq and all(t in sym for t in seq) and (joined, '@ALIA') not in seen:
-                  seen.add((joined, '@ALIA'))
-                  lines.append(f'{joined} :1.6 @ALIA')
-
-          assert lines, 'No valid Alia keyword lines!'
-          out = '\\n'.join(lines) + '\\n'
-          with open(f'{model_dir}/keywords.txt', 'w', encoding='utf-8') as f:
-              f.write(out)
-          print(out)
+          # Prune unused duplicate full-precision .onnx files ONLY when matching .int8.onnx files exist
+          for role in ('encoder', 'decoder', 'joiner'):
+              int8_files = [fn for fn in os.listdir(model_dir) if fn.startswith(role) and fn.endswith('.int8.onnx')]
+              if int8_files:
+                  for fn in os.listdir(model_dir):
+                      if fn.startswith(role) and fn.endswith('.onnx') and not fn.endswith('.int8.onnx'):
+                          os.remove(os.path.join(model_dir, fn))
+                          print('Pruned duplicate fp32 ONNX:', fn)
+          print('Remaining KWS files:', sorted(os.listdir(model_dir)))
           PY
           rm -rf /tmp/alia-py
 
@@ -337,6 +395,15 @@ jobs:
           mv vosk-tmp/vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
           echo "alia-vosk-small-en-us-0.15" > app/src/main/assets/model-en-us/uuid
           rm -rf vosk-model.zip vosk-tmp
+
+      - name: Configure Release Signing With Consistent Cached Keystore
+        run: |
+          cat > keystore.properties <<EOF
+          storeFile=\${HOME}/.android/debug.keystore
+          storePassword=android
+          keyAlias=androiddebugkey
+          keyPassword=android
+          EOF
 
       - name: Accept Android SDK Licenses
         run: |
@@ -349,10 +416,10 @@ jobs:
         with:
           gradle-version: '8.7'
 
-      - name: Run Unit Tests & Build Debug APK
+      - name: Run Unit Tests & Build Shrunk Per-CPU Release APKs
         run: |
           set -o pipefail
-          gradle testDebugUnitTest assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log || {
+          gradle testDebugUnitTest assembleRelease --stacktrace --no-daemon 2>&1 | tee build.log || {
             python3 - <<'PY' || true
           import glob, xml.etree.ElementTree as ET
           for path in sorted(glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')):
@@ -370,24 +437,29 @@ jobs:
             done
             exit 1
           }
+          echo "=== Built Release APK Sizes ==="
+          ls -lh app/build/outputs/apk/release/*.apk
 
-      - name: Upload APK artifact
+      - name: Upload Per-CPU APK Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: alia-android-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          name: alia-android-apks
+          path: app/build/outputs/apk/release/*.apk
           compression-level: 0
 
-      - name: Publish Direct APK Download (No ZIP)
+      - name: Publish Direct Per-CPU APK Downloads (No ZIP)
         continue-on-error: true
         env:
           GH_TOKEN: \${{ github.token }}
         run: |
-          cp app/build/outputs/apk/debug/app-debug.apk Alia-Offline-Assistant.apk
+          mkdir -p dist-apks
+          cp app/build/outputs/apk/release/app-arm64-v8a-release.apk dist-apks/Alia-arm64-v8a.apk
+          cp app/build/outputs/apk/release/app-armeabi-v7a-release.apk dist-apks/Alia-armeabi-v7a.apk
+          ls -lh dist-apks/
           if ! gh release view latest >/dev/null 2>&1; then
-            gh release create latest Alia-Offline-Assistant.apk --title "Alia Offline Assistant APK" --notes "Tap Alia-Offline-Assistant.apk below to install directly on Android (no ZIP extraction needed)."
+            gh release create latest dist-apks/Alia-arm64-v8a.apk dist-apks/Alia-armeabi-v7a.apk --title "Alia Offline Assistant APK" --notes "Install Alia-arm64-v8a.apk on most modern phones (2018+). Use Alia-armeabi-v7a.apk only for older 32-bit Android phones."
           else
-            gh release upload latest Alia-Offline-Assistant.apk --clobber
+            gh release upload latest dist-apks/Alia-arm64-v8a.apk dist-apks/Alia-armeabi-v7a.apk --clobber
           fi
 `,
   },
@@ -519,10 +591,18 @@ include(":app")
     name: 'proguard-rules.pro',
     category: 'gradle',
     language: 'properties',
-    summary: 'Keep rules for Sherpa-ONNX JNI and Vosk offline recognizer in release builds.',
-    content: `-keep class com.k2fsa.sherpa.onnx.** { *; }
+    summary: 'Hardened keep rules for Sherpa-ONNX JNI, Vosk, JNA, and native callbacks in R8-shrunk release builds.',
+    content: `-keepattributes *Annotation*,Signature,InnerClasses,EnclosingMethod
+-keepclasseswithmembernames class * {
+    native <methods>;
+}
+-keep class com.k2fsa.sherpa.onnx.** { *; }
 -keep class org.vosk.** { *; }
 -keep class com.sun.jna.** { *; }
+-keep class * implements com.sun.jna.** { *; }
+-dontwarn com.sun.jna.**
+-dontwarn org.vosk.**
+-dontwarn com.k2fsa.sherpa.onnx.**
 `,
   },
   {
@@ -580,6 +660,12 @@ keyPassword=CHANGE_ME
    - Ranks across saved aliases (*"When I say Chris, I mean Christopher"*), exact/prefix/token matches, edit distance, and phonetic similarity.
    - Automatically dials only clear high-confidence single-number matches; asks for clarification or number choice when ambiguous.
    - Supports local app nicknames (*"When I say chats, open WhatsApp"*) stored strictly on-device in \`SharedPreferences\`.
+6. **Custom Wake Words, Offline Music Player, Brightness & Voice Picker**:
+   - **Custom Wake Words**: Choose from 5 built-in presets (*Hey Alia & Alia*, *Hey Alia*, *Hey Nova*, *Hey Buddy*, *Hey Jarvis*) or type a custom phrase tokenized 100% offline via \`CustomWakeWordEncoder\` using the exported \`bpe_pieces.txt\` table, with automatic rollback to *Hey Alia & Alia* on error.
+   - **Offline Music Search & Built-In Player**: Scans local songs via \`MediaStore\` (requests \`READ_MEDIA_AUDIO\` / \`READ_EXTERNAL_STORAGE\` only when used), fuzzy/phonetic matches titles & artists, plays directly via \`AliaMusicPlayer\` (Pause, Resume, Next, Previous, Stop + automatic ducking during voice commands), and hands off to installed music apps via \`MEDIA_PLAY_FROM_SEARCH\` when no local match is found.
+   - **Screen Brightness & Offline Voice Picker**: Adjusts brightness by voice (requests \`WRITE_SETTINGS\` only when used) and lets you pick Default, Female, Male, or a specific installed offline \`TextToSpeech\` voice (with pitch fallback if only one English voice is installed).
+7. **Lean Per-CPU Release APKs**:
+   - Builds R8-shrunk **\`Alia-arm64-v8a.apk\`** (modern 64-bit phones, 2018+) and **\`Alia-armeabi-v7a.apk\`** (older 32-bit phones), dropping unused \`x86\`/\`x86_64\` libraries and duplicate fp32 ONNX files while keeping the exact same cached signing key for seamless updates.
 
 ## Optional Accent Experiment: Indian-English Vosk Model
 \`vosk-model-small-en-in-0.4\` (~36 MB, Apache 2.0) exists on Alpha Cephei and can be tested for Ugandan/Commonwealth English vowels if desired. To test it without modifying the default \`en-us\` build:

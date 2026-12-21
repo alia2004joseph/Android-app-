@@ -13,6 +13,7 @@ import {
   ListMusic,
   Lock,
   Mic,
+  Pause,
   Phone,
   Play,
   Plus,
@@ -20,8 +21,12 @@ import {
   Send,
   Settings as SettingsIcon,
   ShieldCheck,
+  SkipBack,
+  SkipForward,
   Sliders,
   Smartphone,
+  Square,
+  Sun,
   Trash2,
   Volume2,
   X,
@@ -36,9 +41,12 @@ import {
   HandsetTab,
   InteractionEntry,
   ListeningPhase,
+  MusicPlaybackSnapshot,
   PermissionsState,
   RecognitionEngineMode,
+  TtsVoiceMode,
   WakeSensitivityPreset,
+  WakeWordPresetId,
 } from '../types/alia';
 import { OFFLINE_CONTACTS, SUPPORTED_COMMANDS } from '../data/localIntentMatcher';
 
@@ -48,11 +56,17 @@ interface AndroidPhoneSimulatorProps {
   notificationPresent: boolean;
   screenLocked: boolean;
   flashlightOn: boolean;
+  brightnessPercent: number;
   alarms: AlarmRecord[];
   lastHeard: string;
   lastResponse: string;
   selectedIntentLabel: string;
   sensitivityPreset: WakeSensitivityPreset;
+  wakeWordPreset: WakeWordPresetId;
+  customWakePhrase: string;
+  activeWakeLabel: string;
+  ttsVoiceMode: TtsVoiceMode;
+  musicSnapshot: MusicPlaybackSnapshot;
   engineMode: RecognitionEngineMode;
   aliases: ContactAlias[];
   appAliases: AppAlias[];
@@ -61,7 +75,7 @@ interface AndroidPhoneSimulatorProps {
   wakeHits: number;
   history: InteractionEntry[];
   batteryChecklist: BatteryChecklistState;
-  pendingPermissionPrompt: 'contacts_call' | 'exact_alarm' | null;
+  pendingPermissionPrompt: 'contacts_call' | 'exact_alarm' | 'read_audio' | 'write_settings' | null;
   pendingCommandLabel: string | null;
   activeAppPreview: { name: string; packageName: string } | null;
   activeCallPreview: { name: string; phone: string } | null;
@@ -72,6 +86,11 @@ interface AndroidPhoneSimulatorProps {
   onSelectClarification: (option: ClarificationOption) => void;
   onCancelClarification: () => void;
   onChangeSensitivity: (preset: WakeSensitivityPreset) => void;
+  onChangeWakePreset: (preset: WakeWordPresetId) => void;
+  onApplyCustomWakePhrase: (phrase: string) => void;
+  onChangeTtsVoiceMode: (mode: TtsVoiceMode) => void;
+  onTestVoice: () => void;
+  onMusicControl: (command: 'pause' | 'resume' | 'next' | 'previous' | 'stop') => void;
   onChangeEngineMode: (mode: RecognitionEngineMode) => void;
   onSaveAlias: (spokenAlias: string, targetName: string) => void;
   onRemoveAlias: (spokenAlias: string) => void;
@@ -87,16 +106,24 @@ interface AndroidPhoneSimulatorProps {
 }
 
 const QUICK_PHRASES = [
-  'Open what\'s up',
+  'Play Kampala',
+  'Play Eddy Kenzo on Spotify',
+  'Set brightness to 50 percent',
+  "Open what's up",
   'Close app',
-  'When I say chats, open WhatsApp',
   'Alia, could you switch on my flashlight?',
   'Please call Joseph',
-  'When I say Chris, I mean Christopher',
-  'Call Chris',
   'How much battery do I have left?',
   'Set timer for 5 minutes',
   'Lights off',
+];
+
+const WAKE_WORD_PRESETS: Array<{ id: WakeWordPresetId; label: string }> = [
+  { id: 'hey_alia_both', label: 'Hey Alia & Alia' },
+  { id: 'hey_alia', label: 'Hey Alia' },
+  { id: 'hey_nova', label: 'Hey Nova' },
+  { id: 'hey_buddy', label: 'Hey Buddy' },
+  { id: 'hey_jarvis', label: 'Hey Jarvis' },
 ];
 
 const PRESET_INFO: Record<WakeSensitivityPreset, { label: string; threshold: string; note: string }> = {
@@ -124,11 +151,17 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
   notificationPresent,
   screenLocked,
   flashlightOn,
+  brightnessPercent,
   alarms,
   lastHeard,
   lastResponse,
   selectedIntentLabel,
   sensitivityPreset,
+  wakeWordPreset,
+  customWakePhrase,
+  activeWakeLabel,
+  ttsVoiceMode,
+  musicSnapshot,
   engineMode,
   aliases,
   appAliases,
@@ -148,6 +181,11 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
   onSelectClarification,
   onCancelClarification,
   onChangeSensitivity,
+  onChangeWakePreset,
+  onApplyCustomWakePhrase,
+  onChangeTtsVoiceMode,
+  onTestVoice,
+  onMusicControl,
   onChangeEngineMode,
   onSaveAlias,
   onRemoveAlias,
@@ -164,6 +202,8 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
   const [activeTab, setActiveTab] = useState<HandsetTab>('assistant');
   const [shadeOpen, setShadeOpen] = useState(false);
   const [customPhrase, setCustomPhrase] = useState('');
+  const [wakeInput, setWakeInput] = useState(customWakePhrase);
+  const [wakeError, setWakeError] = useState<string | null>(null);
   const [aliasInput, setAliasInput] = useState('');
   const [targetInput, setTargetInput] = useState('');
   const [appAliasInput, setAppAliasInput] = useState('');
@@ -219,7 +259,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
           : phase === 'processing'
             ? 'Processing...'
             : isWakeListening
-              ? 'Ready · Say "Alia" or "Hey Alia"'
+              ? `Ready · Say "${activeWakeLabel}"`
               : 'Standby · Tap Test Alia';
 
   return (
@@ -264,7 +304,10 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
             )}
           </div>
           <div className="flex items-center gap-2 text-[#A69CC4]">
-            <span>No Network</span>
+            <span className="inline-flex items-center gap-0.5 font-mono-tabular">
+              <Sun className="h-3 w-3 text-amber-300/80" />
+              {brightnessPercent}%
+            </span>
             <span aria-hidden="true">·</span>
             <span className="font-mono-tabular">88%</span>
             <ChevronDown className="h-3.5 w-3.5 text-[#A69CC4]" />
@@ -454,13 +497,13 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                                   {opt.displayName}
                                 </p>
                                 <p className="text-[11px] text-[#A69CC4]">
-                                  {opt.packageName
+                                  {opt.trackUri || opt.packageName
                                     ? opt.phoneLabel
                                     : `${opt.phoneLabel} · ${opt.maskedNumber}`}
                                 </p>
                               </div>
                               <span className="text-[11px] font-semibold text-violet-300">
-                                {opt.packageName ? 'Open' : 'Call'}
+                                {opt.trackUri ? 'Play' : opt.packageName ? 'Open' : 'Call'}
                               </span>
                             </button>
                           ))}
@@ -470,7 +513,9 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           onClick={onCancelClarification}
                           className="text-[11px] text-[#A69CC4] hover:text-white"
                         >
-                          {clarificationOptions.some((o) => Boolean(o.packageName))
+                          {clarificationOptions.some(
+                            (o) => Boolean(o.packageName) || Boolean(o.trackUri),
+                          )
                             ? 'Cancel'
                             : 'Cancel Call'}
                         </button>
@@ -489,7 +534,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           )}
                         </div>
                         <p className="mt-1 text-sm font-semibold text-[#F3F0FF]">
-                          {lastHeard || 'Waiting for "Alia" or "Hey Alia"...'}
+                          {lastHeard || `Waiting for "${activeWakeLabel}"...`}
                         </p>
                         {lastResponse && (
                           <div className="mt-2 flex items-start gap-2 border-t border-[#261D40] pt-2 text-xs text-violet-300">
@@ -498,6 +543,60 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           </div>
                         )}
                       </div>
+
+                      {musicSnapshot.status !== 'idle' && (
+                        <div className="flex items-center justify-between gap-2 rounded-2xl border border-violet-500/45 bg-[#171128] px-3.5 py-2.5">
+                          <div className="min-w-0 flex-1">
+                            <p className="truncate text-xs font-semibold text-[#F3F0FF]">
+                              {musicSnapshot.currentTitle}
+                            </p>
+                            <p className="truncate text-[10px] text-[#A69CC4]">
+                              {musicSnapshot.currentArtist} ·{' '}
+                              {musicSnapshot.status === 'playing' ? 'Playing' : 'Paused'}
+                            </p>
+                          </div>
+                          <div className="flex items-center gap-1">
+                            <button
+                              type="button"
+                              aria-label="Previous song"
+                              onClick={() => onMusicControl('previous')}
+                              className="rounded-lg p-1.5 text-[#D6CEEE] hover:bg-[#261D40]"
+                            >
+                              <SkipBack className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label={musicSnapshot.status === 'playing' ? 'Pause song' : 'Resume song'}
+                              onClick={() =>
+                                onMusicControl(musicSnapshot.status === 'playing' ? 'pause' : 'resume')
+                              }
+                              className="rounded-lg bg-violet-600/30 p-1.5 text-violet-200 hover:bg-violet-600/50"
+                            >
+                              {musicSnapshot.status === 'playing' ? (
+                                <Pause className="h-3.5 w-3.5" />
+                              ) : (
+                                <Play className="h-3.5 w-3.5" />
+                              )}
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Next song"
+                              onClick={() => onMusicControl('next')}
+                              className="rounded-lg p-1.5 text-[#D6CEEE] hover:bg-[#261D40]"
+                            >
+                              <SkipForward className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              aria-label="Stop music"
+                              onClick={() => onMusicControl('stop')}
+                              className="rounded-lg p-1.5 text-[#A69CC4] hover:bg-[#261D40] hover:text-white"
+                            >
+                              <Square className="h-3 w-3" />
+                            </button>
+                          </div>
+                        </div>
+                      )}
 
                       <form onSubmit={handleSubmitForm} className="flex gap-2">
                         <input
@@ -686,6 +785,83 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                       </div>
                     </div>
 
+                    {/* Wake Word Picker (Presets + Custom Phrase) */}
+                    <div className="space-y-2 rounded-2xl border border-[#261D40] bg-[#171128] p-3.5">
+                      <div className="flex items-center justify-between">
+                        <p className="text-xs font-semibold text-[#F3F0FF]">Wake Word</p>
+                        <span className="text-[10px] text-violet-300">{activeWakeLabel}</span>
+                      </div>
+                      <div className="grid grid-cols-2 gap-1.5">
+                        {WAKE_WORD_PRESETS.map((wp) => {
+                          const active = wakeWordPreset === wp.id;
+                          return (
+                            <button
+                              key={wp.id}
+                              type="button"
+                              onClick={() => {
+                                setWakeError(null);
+                                onChangeWakePreset(wp.id);
+                              }}
+                              className={`rounded-xl border px-2.5 py-1.5 text-[11px] font-medium transition-colors ${
+                                active
+                                  ? 'border-violet-400 bg-violet-600/20 text-violet-200'
+                                  : 'border-[#261D40] bg-[#0E091A] text-[#D6CEEE]'
+                              }`}
+                            >
+                              {wp.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const normalized = wakeInput
+                            .toUpperCase()
+                            .replace(/[^A-Z\s]/g, ' ')
+                            .replace(/\s+/g, ' ')
+                            .trim();
+                          const letters = normalized.replace(/\s+/g, '').length;
+                          const words = normalized ? normalized.split(' ') : [];
+                          if (!normalized) {
+                            setWakeError('Enter English letters.');
+                          } else if (letters < 4) {
+                            setWakeError('Use at least 4 letters.');
+                          } else if (words.length > 4) {
+                            setWakeError('Keep to 4 words or fewer.');
+                          } else {
+                            setWakeError(
+                              letters === 4
+                                ? 'Applied (short phrase—Balanced/Noisy sensitivity recommended).'
+                                : null,
+                            );
+                            onApplyCustomWakePhrase(wakeInput.trim());
+                          }
+                        }}
+                        className="flex gap-1.5 pt-1"
+                      >
+                        <input
+                          type="text"
+                          value={wakeInput}
+                          onChange={(e) => {
+                            setWakeInput(e.target.value);
+                            setWakeError(null);
+                          }}
+                          placeholder="Custom phrase (Hey Maya)"
+                          className="min-w-0 flex-1 rounded-lg border border-[#261D40] bg-[#0E091A] px-2.5 py-1.5 text-[11px] text-[#F3F0FF] placeholder-[#7B6F9C] focus:border-violet-500 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="shrink-0 rounded-lg bg-violet-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-violet-500"
+                        >
+                          Apply
+                        </button>
+                      </form>
+                      {wakeError && (
+                        <p className="text-[10px] text-amber-300">{wakeError}</p>
+                      )}
+                    </div>
+
                     {/* Sensitivity Presets */}
                     <div className="space-y-2 rounded-2xl border border-[#261D40] bg-[#171128] p-3.5">
                       <p className="text-xs font-semibold text-[#F3F0FF]">
@@ -748,6 +924,46 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           </button>
                         );
                       })}
+                    </div>
+
+                    {/* Assistant Voice Picker (Offline TTS) */}
+                    <div className="space-y-2 rounded-2xl border border-[#261D40] bg-[#171128] p-3.5">
+                      <p className="text-xs font-semibold text-[#F3F0FF]">
+                        Assistant Voice (Offline TTS)
+                      </p>
+                      <div className="grid grid-cols-3 gap-1.5">
+                        {(
+                          [
+                            { id: 'default', label: 'Default' },
+                            { id: 'female', label: 'Female' },
+                            { id: 'male', label: 'Male' },
+                          ] as Array<{ id: TtsVoiceMode; label: string }>
+                        ).map((mode) => {
+                          const active = ttsVoiceMode === mode.id;
+                          return (
+                            <button
+                              key={mode.id}
+                              type="button"
+                              onClick={() => onChangeTtsVoiceMode(mode.id)}
+                              className={`rounded-xl border px-2 py-2 text-[11px] font-semibold transition-colors ${
+                                active
+                                  ? 'border-violet-400 bg-violet-600/20 text-violet-200'
+                                  : 'border-[#261D40] bg-[#0E091A] text-[#D6CEEE]'
+                              }`}
+                            >
+                              {mode.label}
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <button
+                        type="button"
+                        onClick={onTestVoice}
+                        className="inline-flex w-full items-center justify-center gap-1.5 rounded-lg bg-violet-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-violet-500"
+                      >
+                        <Volume2 className="h-3.5 w-3.5" />
+                        Test Voice
+                      </button>
                     </div>
 
                     {/* Local Contact Aliases */}
@@ -1115,6 +1331,10 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                   <div className="flex h-10 w-10 items-center justify-center rounded-full bg-violet-600/20 text-violet-300">
                     {pendingPermissionPrompt === 'contacts_call' ? (
                       <Phone className="h-5 w-5" />
+                    ) : pendingPermissionPrompt === 'read_audio' ? (
+                      <ListMusic className="h-5 w-5" />
+                    ) : pendingPermissionPrompt === 'write_settings' ? (
+                      <Sun className="h-5 w-5" />
                     ) : (
                       <AlarmClock className="h-5 w-5" />
                     )}
@@ -1123,7 +1343,11 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                     <h3 className="font-display text-base font-bold text-[#F3F0FF]">
                       {pendingPermissionPrompt === 'contacts_call'
                         ? 'Allow Contacts & Phone?'
-                        : 'Allow Exact Alarms?'}
+                        : pendingPermissionPrompt === 'read_audio'
+                          ? 'Allow Music Library Access?'
+                          : pendingPermissionPrompt === 'write_settings'
+                            ? 'Allow Screen Brightness?'
+                            : 'Allow Exact Alarms?'}
                     </h3>
                     <p className="text-[11px] text-[#A69CC4]">
                       Requested just-in-time for &ldquo;{pendingCommandLabel}&rdquo;
@@ -1134,7 +1358,11 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                 <p className="mt-3 text-xs leading-relaxed text-[#D6CEEE]">
                   {pendingPermissionPrompt === 'contacts_call'
                     ? 'Alia asks for READ_CONTACTS + CALL_PHONE only when you ask to call someone. Contacts stay strictly on your phone.'
-                    : 'Alia asks for SCHEDULE_EXACT_ALARM only when you set an alarm by voice.'}
+                    : pendingPermissionPrompt === 'read_audio'
+                      ? 'Alia scans your saved phone songs offline (READ_MEDIA_AUDIO) with zero internet access.'
+                      : pendingPermissionPrompt === 'write_settings'
+                        ? 'Alia asks for WRITE_SETTINGS only when you change screen brightness by voice.'
+                        : 'Alia asks for SCHEDULE_EXACT_ALARM only when you set an alarm by voice.'}
                 </p>
 
                 <div className="mt-5 flex gap-2.5">
@@ -1152,7 +1380,11 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                   >
                     {pendingPermissionPrompt === 'contacts_call'
                       ? 'Allow Call Access'
-                      : 'Allow Alarms'}
+                      : pendingPermissionPrompt === 'read_audio'
+                        ? 'Allow Music Access'
+                        : pendingPermissionPrompt === 'write_settings'
+                          ? 'Allow Brightness'
+                          : 'Allow Alarms'}
                   </button>
                 </div>
               </div>

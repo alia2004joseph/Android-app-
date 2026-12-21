@@ -787,6 +787,496 @@ object InstalledAppResolver {
 `,
   },
   {
+    path: 'app/src/main/java/com/alia/assistant/intent/LocalMusicResolver.kt',
+    name: 'LocalMusicResolver.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      '100% offline local song library scanner (MediaStore) and pure-Kotlin fuzzy/phonetic title & artist matcher with 60s cache and grammar tokens.',
+    content: `package com.alia.assistant.intent
+
+import android.Manifest
+import android.content.ContentUris
+import android.content.Context
+import android.content.pm.PackageManager
+import android.os.Build
+import android.provider.MediaStore
+import androidx.core.content.ContextCompat
+import java.util.Locale
+import kotlin.math.max
+
+data class MusicTrack(
+    val id: Long,
+    val title: String,
+    val artist: String,
+    val album: String,
+    val contentUri: String,
+    val durationMs: Long
+)
+
+data class MusicMatchCandidate(
+    val track: MusicTrack,
+    val score: Float,
+    val matchedVia: String
+)
+
+sealed class MusicResolution {
+    data class DirectPlay(
+        val track: MusicTrack,
+        val queue: List<MusicTrack>,
+        val startIndex: Int,
+        val score: Float,
+        val reason: String
+    ) : MusicResolution()
+
+    data class NeedsClarification(
+        val query: String,
+        val prompt: String,
+        val candidates: List<MusicMatchCandidate>
+    ) : MusicResolution()
+
+    data class NoMatch(val query: String) : MusicResolution()
+}
+
+/**
+ * Pure local MediaStore audio resolver. Song metadata never leaves the phone.
+ * Scoring functions are pure Kotlin/JVM for unit testing.
+ */
+object LocalMusicResolver {
+
+    const val AUTO_PLAY_MIN_SCORE = 0.74f
+    const val AUTO_PLAY_MIN_MARGIN = 0.12f
+    const val CLARIFY_MIN_SCORE = 0.52f
+    private const val CACHE_TTL_MS = 60_000L
+
+    @Volatile
+    private var cachedTracks: List<MusicTrack> = emptyList()
+
+    @Volatile
+    private var lastCacheMs: Long = 0L
+
+    fun hasAudioPermission(context: Context): Boolean {
+        val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            Manifest.permission.READ_MEDIA_AUDIO
+        } else {
+            Manifest.permission.READ_EXTERNAL_STORAGE
+        }
+        return ContextCompat.checkSelfPermission(context, perm) == PackageManager.PERMISSION_GRANTED
+    }
+
+    fun loadLocalSongs(context: Context, forceRefresh: Boolean = false): List<MusicTrack> {
+        if (!hasAudioPermission(context)) return emptyList()
+        val now = System.currentTimeMillis()
+        val existing = cachedTracks
+        if (!forceRefresh && existing.isNotEmpty() && (now - lastCacheMs) < CACHE_TTL_MS) {
+            return existing
+        }
+
+        val projection = arrayOf(
+            MediaStore.Audio.Media._ID,
+            MediaStore.Audio.Media.TITLE,
+            MediaStore.Audio.Media.ARTIST,
+            MediaStore.Audio.Media.ALBUM,
+            MediaStore.Audio.Media.DURATION
+        )
+        val selection = "\${MediaStore.Audio.Media.IS_MUSIC} != 0"
+        val sortOrder = "\${MediaStore.Audio.Media.TITLE} ASC"
+        val list = mutableListOf<MusicTrack>()
+
+        runCatching {
+            context.contentResolver.query(
+                MediaStore.Audio.Media.EXTERNAL_CONTENT_URI,
+                projection,
+                selection,
+                null,
+                sortOrder
+            )?.use { cursor ->
+                val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media._ID)
+                val titleIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.TITLE)
+                val artistIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ARTIST)
+                val albumIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.ALBUM)
+                val durIdx = cursor.getColumnIndexOrThrow(MediaStore.Audio.Media.DURATION)
+
+                while (cursor.moveToNext() && list.size < 600) {
+                    val id = cursor.getLong(idIdx)
+                    val title = cursor.getString(titleIdx)?.trim().orEmpty()
+                    if (title.isEmpty()) continue
+                    val rawArtist = cursor.getString(artistIdx)?.trim().orEmpty()
+                    val artist = if (rawArtist.isEmpty() || rawArtist == "<unknown>") "Unknown Artist" else rawArtist
+                    val album = cursor.getString(albumIdx)?.trim().orEmpty()
+                    val duration = cursor.getLong(durIdx).coerceAtLeast(0L)
+                    if (duration in 1L..4_999L) continue // Skip tiny notification/UI sounds
+                    val uri = ContentUris.withAppendedId(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, id).toString()
+                    list.add(MusicTrack(id, title, artist, album, uri, duration))
+                }
+            }
+        }
+
+        cachedTracks = list
+        lastCacheMs = now
+        return list
+    }
+
+    fun getCachedGrammarTokens(context: Context, maxTokens: Int = 120): List<String> {
+        if (!hasAudioPermission(context)) return emptyList()
+        val tracks = if (cachedTracks.isNotEmpty()) cachedTracks else loadLocalSongs(context)
+        val tokens = linkedSetOf<String>()
+        for (track in tracks) {
+            val combined = "\${track.title} \${track.artist}".lowercase(Locale.US)
+            for (part in combined.split(Regex("\\\\s+"))) {
+                val clean = part.replace(Regex("[^a-z']"), "")
+                if (clean.length >= 2) {
+                    tokens.add(clean)
+                    if (tokens.size >= maxTokens) return tokens.toList()
+                }
+            }
+        }
+        return tokens.toList()
+    }
+
+    fun resolve(rawQuery: String, tracks: List<MusicTrack>): MusicResolution {
+        val cleanQuery = ContactResolver.normalizeName(rawQuery)
+        if (cleanQuery.isBlank() || tracks.isEmpty()) {
+            return MusicResolution.NoMatch(rawQuery.trim())
+        }
+
+        val ranked = scoreAndRankCandidates(cleanQuery, tracks)
+        if (ranked.isEmpty() || ranked.first().score < CLARIFY_MIN_SCORE) {
+            return MusicResolution.NoMatch(rawQuery.trim())
+        }
+
+        val top = ranked.first()
+        val second = ranked.getOrNull(1)
+        val marginOk = second == null || (top.score - second.score) >= AUTO_PLAY_MIN_MARGIN
+
+        if (top.score >= AUTO_PLAY_MIN_SCORE && marginOk) {
+            val orderedQueue = ranked.map { it.track }
+                .plus(tracks.filterNot { t -> ranked.any { it.track.id == t.id } })
+            return MusicResolution.DirectPlay(
+                track = top.track,
+                queue = orderedQueue,
+                startIndex = 0,
+                score = top.score,
+                reason = top.matchedVia
+            )
+        }
+
+        val close = ranked
+            .filter { it.score >= CLARIFY_MIN_SCORE && (top.score - it.score) <= 0.16f }
+            .take(3)
+            .ifEmpty { listOf(top) }
+
+        val prompt = if (close.size >= 2) {
+            val names = close.take(2).joinToString(" or ") { it.track.title }
+            "Did you mean \$names?"
+        } else {
+            "Did you mean \${top.track.title} by \${top.track.artist}?"
+        }
+
+        return MusicResolution.NeedsClarification(
+            query = rawQuery.trim(),
+            prompt = prompt,
+            candidates = close
+        )
+    }
+
+    fun scoreAndRankCandidates(rawQuery: String, tracks: List<MusicTrack>): List<MusicMatchCandidate> {
+        val query = ContactResolver.normalizeName(rawQuery)
+        if (query.isBlank()) return emptyList()
+
+        return tracks.mapNotNull { track ->
+            val scored = scoreSingleTrack(query, track)
+            if (scored.score > 0f) scored else null
+        }.sortedByDescending { it.score }
+    }
+
+    private fun scoreSingleTrack(query: String, track: MusicTrack): MusicMatchCandidate {
+        val titleNorm = ContactResolver.normalizeName(track.title)
+        val artistNorm = ContactResolver.normalizeName(track.artist)
+        val combinedNorm = "\$titleNorm \$artistNorm".trim()
+
+        var bestScore = 0f
+        var bestReason = "fuzzy"
+
+        fun consider(score: Float, reason: String) {
+            if (score > bestScore) {
+                bestScore = score
+                bestReason = reason
+            }
+        }
+
+        if (query == titleNorm) consider(1.0f, "exact title")
+        if (query == artistNorm && artistNorm != "unknown artist") consider(0.88f, "exact artist")
+        if (query == combinedNorm) consider(0.98f, "exact title and artist")
+
+        if (titleNorm.startsWith(query) && query.length >= 3) consider(0.84f, "title prefix")
+        else if (titleNorm.contains(query) && query.length >= 3) consider(0.76f, "title match")
+
+        if (artistNorm != "unknown artist" && artistNorm.contains(query) && query.length >= 3) {
+            consider(0.78f, "artist match")
+        }
+
+        val queryTokens = query.split(" ").filter { it.isNotBlank() }
+        val titleTokens = titleNorm.split(" ").filter { it.isNotBlank() }
+        val combinedTokens = combinedNorm.split(" ").filter { it.isNotBlank() }
+
+        if (queryTokens.isNotEmpty() && titleTokens.isNotEmpty()) {
+            val titleHits = queryTokens.count { qt ->
+                titleTokens.any { tt -> tt == qt || (qt.length >= 3 && ContactResolver.stringSimilarity(qt, tt) >= 0.84f) }
+            }
+            if (titleHits > 0) {
+                val ratio = titleHits.toFloat() / max(queryTokens.size, titleTokens.size).toFloat()
+                val cov = titleHits.toFloat() / queryTokens.size.toFloat()
+                consider(0.60f + (ratio * 0.20f) + (cov * 0.14f), "title tokens")
+            }
+        }
+
+        if (queryTokens.isNotEmpty() && combinedTokens.isNotEmpty()) {
+            val combinedHits = queryTokens.count { qt ->
+                combinedTokens.any { ct -> ct == qt || (qt.length >= 3 && ContactResolver.stringSimilarity(qt, ct) >= 0.84f) }
+            }
+            if (combinedHits == queryTokens.size && queryTokens.size >= 2) {
+                consider(0.86f, "title+artist tokens")
+            }
+        }
+
+        val titleSim = ContactResolver.stringSimilarity(query, titleNorm)
+        if (titleSim >= 0.68f) consider(titleSim * 0.92f, "fuzzy title")
+
+        val qPh = ContactResolver.phoneticKey(query)
+        val tPh = ContactResolver.phoneticKey(titleNorm)
+        if (qPh.isNotEmpty() && tPh.isNotEmpty() && qPh == tPh) {
+            consider(0.80f, "phonetic title")
+        }
+
+        return MusicMatchCandidate(track, bestScore.coerceIn(0f, 1f), bestReason)
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/main/java/com/alia/assistant/media/AliaMusicPlayer.kt',
+    name: 'AliaMusicPlayer.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'Built-in offline MediaPlayer queue manager with audio focus, play/pause/stop/next/previous controls, and automatic pause/resume around voice command windows.',
+    content: `package com.alia.assistant.media
+
+import android.content.Context
+import android.media.AudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
+import android.media.MediaPlayer
+import android.net.Uri
+import android.os.Build
+import com.alia.assistant.intent.MusicTrack
+import com.alia.assistant.service.AliaServiceState
+
+enum class PlaybackStatus {
+    IDLE,
+    PLAYING,
+    PAUSED
+}
+
+data class MusicPlaybackSnapshot(
+    val status: PlaybackStatus = PlaybackStatus.IDLE,
+    val currentTitle: String = "",
+    val currentArtist: String = "",
+    val currentIndex: Int = 0,
+    val queueSize: Int = 0
+)
+
+object AliaMusicPlayer {
+    private var mediaPlayer: MediaPlayer? = null
+    private var queue: List<MusicTrack> = emptyList()
+    private var currentIndex: Int = 0
+    private var audioManager: AudioManager? = null
+    private var focusRequest: AudioFocusRequest? = null
+    private var pausedForVoiceCommand: Boolean = false
+
+    fun playQueue(context: Context, tracks: List<MusicTrack>, startIndex: Int = 0): String {
+        if (tracks.isEmpty()) return "No songs available to play."
+        queue = tracks
+        currentIndex = startIndex.coerceIn(0, tracks.lastIndex)
+        pausedForVoiceCommand = false
+        return startCurrentTrack(context.applicationContext)
+    }
+
+    fun playSingleUri(context: Context, uriString: String, title: String, artist: String): String {
+        val single = MusicTrack(
+            id = uriString.hashCode().toLong(),
+            title = title,
+            artist = artist,
+            album = "",
+            contentUri = uriString,
+            durationMs = 0L
+        )
+        return playQueue(context, listOf(single), 0)
+    }
+
+    private fun startCurrentTrack(appContext: Context): String {
+        val track = queue.getOrNull(currentIndex) ?: return "Song not found."
+        releasePlayerOnly()
+        requestAudioFocus(appContext)
+
+        return runCatching {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                )
+                setDataSource(appContext, Uri.parse(track.contentUri))
+                setOnCompletionListener {
+                    if (queue.size > 1 && currentIndex + 1 < queue.size) {
+                        currentIndex++
+                        startCurrentTrack(appContext)
+                    } else {
+                        publishSnapshot(PlaybackStatus.PAUSED)
+                    }
+                }
+                setOnErrorListener { _, _, _ ->
+                    publishSnapshot(PlaybackStatus.IDLE)
+                    true
+                }
+                prepare()
+                start()
+            }
+            mediaPlayer = mp
+            publishSnapshot(PlaybackStatus.PLAYING)
+            "Playing \${track.title} by \${track.artist}"
+        }.getOrElse {
+            publishSnapshot(PlaybackStatus.IDLE)
+            "Could not play \${track.title} on this device."
+        }
+    }
+
+    fun pause(manual: Boolean = true): String {
+        if (manual) pausedForVoiceCommand = false
+        val mp = mediaPlayer ?: return "Nothing is playing right now."
+        return runCatching {
+            if (mp.isPlaying) mp.pause()
+            publishSnapshot(PlaybackStatus.PAUSED)
+            "Music paused"
+        }.getOrElse { "Unable to pause music." }
+    }
+
+    fun resume(): String {
+        pausedForVoiceCommand = false
+        val mp = mediaPlayer ?: return "Nothing is paused right now."
+        return runCatching {
+            mp.start()
+            publishSnapshot(PlaybackStatus.PLAYING)
+            val track = queue.getOrNull(currentIndex)
+            if (track != null) "Resuming \${track.title}" else "Music resumed"
+        }.getOrElse { "Unable to resume music." }
+    }
+
+    fun next(context: Context): String {
+        if (queue.isEmpty()) return "No song queue is loaded."
+        currentIndex = (currentIndex + 1) % queue.size
+        pausedForVoiceCommand = false
+        return startCurrentTrack(context.applicationContext)
+    }
+
+    fun previous(context: Context): String {
+        if (queue.isEmpty()) return "No song queue is loaded."
+        currentIndex = if (currentIndex - 1 < 0) queue.lastIndex else currentIndex - 1
+        pausedForVoiceCommand = false
+        return startCurrentTrack(context.applicationContext)
+    }
+
+    fun stop(): String {
+        pausedForVoiceCommand = false
+        releasePlayerOnly()
+        abandonAudioFocus()
+        queue = emptyList()
+        currentIndex = 0
+        publishSnapshot(PlaybackStatus.IDLE)
+        return "Music stopped"
+    }
+
+    fun pauseForVoiceCommand() {
+        val mp = mediaPlayer ?: return
+        runCatching {
+            if (mp.isPlaying) {
+                mp.pause()
+                pausedForVoiceCommand = true
+                publishSnapshot(PlaybackStatus.PAUSED)
+            }
+        }
+    }
+
+    fun resumeAfterVoiceCommandIfPaused() {
+        if (!pausedForVoiceCommand) return
+        pausedForVoiceCommand = false
+        val mp = mediaPlayer ?: return
+        runCatching {
+            mp.start()
+            publishSnapshot(PlaybackStatus.PLAYING)
+        }
+    }
+
+    fun clearVoicePauseFlag() {
+        pausedForVoiceCommand = false
+    }
+
+    private fun requestAudioFocus(context: Context) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+        audioManager = am
+        val attrs = AudioAttributes.Builder()
+            .setUsage(AudioAttributes.USAGE_MEDIA)
+            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+            .build()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                .setAudioAttributes(attrs)
+                .setOnAudioFocusChangeListener { change ->
+                    if (change == AudioManager.AUDIOFOCUS_LOSS || change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT) {
+                        pause(manual = false)
+                    }
+                }
+                .build()
+            focusRequest = req
+            am.requestAudioFocus(req)
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        val am = audioManager ?: return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { am.abandonAudioFocusRequest(it) }
+        }
+    }
+
+    private fun releasePlayerOnly() {
+        runCatching {
+            mediaPlayer?.stop()
+            mediaPlayer?.release()
+        }
+        mediaPlayer = null
+    }
+
+    private fun publishSnapshot(status: PlaybackStatus) {
+        val track = queue.getOrNull(currentIndex)
+        AliaServiceState.updateState {
+            it.copy(
+                musicSnapshot = MusicPlaybackSnapshot(
+                    status = status,
+                    currentTitle = track?.title.orEmpty(),
+                    currentArtist = track?.artist.orEmpty(),
+                    currentIndex = currentIndex,
+                    queueSize = queue.size
+                )
+            )
+        }
+    }
+}
+`,
+  },
+  {
     path: 'app/src/main/java/com/alia/assistant/intent/LocalIntentMatcher.kt',
     name: 'LocalIntentMatcher.kt',
     category: 'kotlin',
@@ -839,6 +1329,9 @@ enum class AppTarget(val displayName: String) {
     PHONE("Phone")
 }
 
+enum class MusicControlAction { PAUSE, RESUME, STOP, NEXT, PREVIOUS }
+enum class BrightnessMode { UP, DOWN, MAX, MIN, SET_PERCENT }
+
 sealed class ParsedIntent(val intentLabel: String) {
     data class Flashlight(val enabled: Boolean?) : ParsedIntent(
         when (enabled) {
@@ -851,6 +1344,9 @@ sealed class ParsedIntent(val intentLabel: String) {
     data object DateQuery : ParsedIntent("get_date")
     data object Battery : ParsedIntent("get_battery")
     data class Volume(val action: VolumeAction) : ParsedIntent("volume_\${action.name.lowercase()}")
+    data class Brightness(val mode: BrightnessMode, val percent: Int? = null) : ParsedIntent("brightness_\${mode.name.lowercase()}")
+    data class PlayMusic(val query: String, val appHint: String? = null) : ParsedIntent("play_music")
+    data class MusicControl(val action: MusicControlAction) : ParsedIntent("music_\${action.name.lowercase()}")
     data class Timer(val seconds: Int, val label: String) : ParsedIntent("set_timer")
     data class MathQuery(val expression: String, val formattedAnswer: String) : ParsedIntent("offline_math")
     data class TeachAlias(val spokenAlias: String, val targetName: String) : ParsedIntent("teach_contact_alias")
@@ -877,7 +1373,8 @@ object LocalIntentMatcher {
         val phoneLabel: String,
         val maskedNumber: String,
         val rawNumber: String,
-        val packageName: String? = null
+        val packageName: String? = null,
+        val trackUri: String? = null
     )
 
     data class ExecutionReport(
@@ -1029,6 +1526,59 @@ object LocalIntentMatcher {
         }
         if (lower.contains("volume down") || lower.contains("quieter") || lower.contains("softer") || lower.contains("decrease volume") || lower.contains("lower volume") || lower.contains("turn down")) {
             return ParsedIntent.Volume(VolumeAction.DOWN)
+        }
+
+        // 4b. Screen Brightness ("increase brightness", "dim screen", "set brightness to 50 percent")
+        if (lower.contains("brightness") || lower.contains("dim screen") || lower.contains("dim the screen") || lower == "dim" || lower == "brighter" || lower == "darker") {
+            val pctMatch = Regex("""(\\d{1,3})\\s*(?:%|percent)?""").find(normalizeSpokenNumbers(lower))
+            return when {
+                pctMatch != null && lower.contains("brightness") -> {
+                    val pct = (pctMatch.groupValues[1].toIntOrNull() ?: 50).coerceIn(5, 100)
+                    ParsedIntent.Brightness(BrightnessMode.SET_PERCENT, pct)
+                }
+                lower.contains("max") || lower.contains("full") || lower.contains("highest") ->
+                    ParsedIntent.Brightness(BrightnessMode.MAX, 100)
+                lower.contains("min") || lower.contains("lowest") ->
+                    ParsedIntent.Brightness(BrightnessMode.MIN, 10)
+                lower.contains("up") || lower.contains("increase") || lower.contains("raise") || lower.contains("higher") || lower.contains("brighter") ->
+                    ParsedIntent.Brightness(BrightnessMode.UP)
+                else ->
+                    ParsedIntent.Brightness(BrightnessMode.DOWN)
+            }
+        }
+
+        // 4c. Music playback controls ("pause music", "resume", "next song", "previous song", "stop music")
+        if (Regex("""^(?:pause|pause\\s+(?:the\\s+)?(?:music|song|track|playback))$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.PAUSE)
+        }
+        if (Regex("""^(?:resume|continue|unpause)(?:\\s+(?:the\\s+)?(?:music|song|track|playback))?$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.RESUME)
+        }
+        if (Regex("""^(?:stop\\s+(?:the\\s+)?(?:music|song|track|playing|playback)|stop\\s+playing)$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.STOP)
+        }
+        if (Regex("""^(?:next|skip)(?:\\s+(?:the\\s+)?(?:song|track|music))?$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.NEXT)
+        }
+        if (Regex("""^(?:previous|prev|last\\s+song|previous\\s+song|previous\\s+track|back\\s+song)$""").containsMatchIn(lower)) {
+            return ParsedIntent.MusicControl(MusicControlAction.PREVIOUS)
+        }
+
+        // 4d. Music search & play ("play Kampala", "play Eddy Kenzo on Spotify")
+        val playAppMatch = Regex("""^play\\s+(.+?)\\s+(?:on|in|with|using)\\s+(spotify|youtube\\s+music|vlc|boomplay|samsung\\s+music)$""", RegexOption.IGNORE_CASE).find(cleaned)
+        if (playAppMatch != null) {
+            val songQuery = playAppMatch.groupValues[1].trim()
+            val appHint = playAppMatch.groupValues[2].trim()
+            if (songQuery.isNotEmpty()) {
+                return ParsedIntent.PlayMusic(songQuery, appHint)
+            }
+        }
+        val playMatch = Regex("""^play\\s+(?:the\\s+song\\s+|song\\s+|track\\s+|music\\s+)?(.+)$""", RegexOption.IGNORE_CASE).find(cleaned)
+        if (playMatch != null) {
+            val songQuery = playMatch.groupValues[1].trim()
+            if (songQuery.isNotEmpty() && songQuery.lowercase(Locale.US) !in setOf("a game", "video")) {
+                return ParsedIntent.PlayMusic(songQuery, null)
+            }
         }
 
         // 5. Timers
@@ -1190,6 +1740,15 @@ object LocalIntentMatcher {
     }
 
     fun openClarificationOption(context: Context, option: ClarificationOption): String {
+        val uri = option.trackUri
+        if (!uri.isNullOrBlank()) {
+            return com.alia.assistant.media.AliaMusicPlayer.playSingleUri(
+                context = context,
+                uriString = uri,
+                title = option.displayName,
+                artist = option.phoneLabel
+            )
+        }
         val pkg = option.packageName
         if (!pkg.isNullOrBlank()) {
             return launchPackage(context, pkg, option.displayName)
@@ -1206,7 +1765,7 @@ object LocalIntentMatcher {
         if (Regex("""\\b(no|cancel|stop|never mind|abort|wrong)\\b""").containsMatchIn(lower)) {
             return ClarificationSelection.Cancelled
         }
-        if (options.size == 1 && Regex("""\\b(yes|yeah|yep|correct|right|confirm|dial|open|launch)\\b""").containsMatchIn(lower)) {
+        if (options.size == 1 && Regex("""\\b(yes|yeah|yep|correct|right|confirm|dial|open|launch|play)\\b""").containsMatchIn(lower)) {
             return ClarificationSelection.Selected(options[0])
         }
         if (Regex("""\\b(third|3rd|option 3|option three)\\b""").containsMatchIn(lower) && options.size >= 3) {
@@ -1267,6 +1826,18 @@ object LocalIntentMatcher {
                     VolumeAction.UNMUTE -> AudioManager.ADJUST_UNMUTE to "Media volume unmuted"
                 }
                 ExecutionReport(rawTranscript, adjustMediaVolume(context, dir, label), parsed.intentLabel, true)
+            }
+            is ParsedIntent.Brightness -> handleBrightness(context, rawTranscript, parsed)
+            is ParsedIntent.PlayMusic -> handlePlayMusic(context, rawTranscript, parsed)
+            is ParsedIntent.MusicControl -> {
+                val reply = when (parsed.action) {
+                    MusicControlAction.PAUSE -> com.alia.assistant.media.AliaMusicPlayer.pause(manual = true)
+                    MusicControlAction.RESUME -> com.alia.assistant.media.AliaMusicPlayer.resume()
+                    MusicControlAction.STOP -> com.alia.assistant.media.AliaMusicPlayer.stop()
+                    MusicControlAction.NEXT -> com.alia.assistant.media.AliaMusicPlayer.next(context)
+                    MusicControlAction.PREVIOUS -> com.alia.assistant.media.AliaMusicPlayer.previous(context)
+                }
+                ExecutionReport(rawTranscript, reply, parsed.intentLabel, true)
             }
             is ParsedIntent.Timer -> {
                 ExecutionReport(rawTranscript, startTimerIntent(context, parsed.seconds, parsed.label), parsed.intentLabel, true)
@@ -1386,6 +1957,120 @@ object LocalIntentMatcher {
             "Going home"
         }.getOrElse {
             "Unable to return to home screen"
+        }
+    }
+
+    private fun handleBrightness(
+        context: Context,
+        original: String,
+        parsed: ParsedIntent.Brightness
+    ): ExecutionReport {
+        if (!Settings.System.canWrite(context)) {
+            AliaServiceState.requestWriteSettingsPermission(original)
+            return ExecutionReport(
+                original,
+                "Please allow Modify system settings to change screen brightness.",
+                parsed.intentLabel,
+                true
+            )
+        }
+
+        return runCatching {
+            val resolver = context.contentResolver
+            val currentRaw = Settings.System.getInt(resolver, Settings.System.SCREEN_BRIGHTNESS, 128).coerceIn(0, 255)
+            val currentPct = ((currentRaw / 255f) * 100f).toInt().coerceIn(5, 100)
+            val targetPct = when (parsed.mode) {
+                BrightnessMode.SET_PERCENT -> (parsed.percent ?: currentPct).coerceIn(5, 100)
+                BrightnessMode.MAX -> 100
+                BrightnessMode.MIN -> 10
+                BrightnessMode.UP -> (currentPct + 20).coerceAtMost(100)
+                BrightnessMode.DOWN -> (currentPct - 20).coerceAtLeast(10)
+            }
+            val targetRaw = ((targetPct / 100f) * 255f).toInt().coerceIn(10, 255)
+            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS_MODE, Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+            Settings.System.putInt(resolver, Settings.System.SCREEN_BRIGHTNESS, targetRaw)
+            ExecutionReport(original, "Brightness set to \$targetPct percent", parsed.intentLabel, true)
+        }.getOrElse {
+            ExecutionReport(original, "Unable to change brightness on this device.", parsed.intentLabel, true)
+        }
+    }
+
+    private fun handlePlayMusic(
+        context: Context,
+        original: String,
+        parsed: ParsedIntent.PlayMusic
+    ): ExecutionReport {
+        // Explicit streaming/external music app request hands off directly via MEDIA_PLAY_FROM_SEARCH
+        if (!parsed.appHint.isNullOrBlank()) {
+            val reply = launchMusicAppSearch(context, parsed.query, parsed.appHint)
+            return ExecutionReport(original, reply, parsed.intentLabel, true)
+        }
+
+        if (!LocalMusicResolver.hasAudioPermission(context)) {
+            AliaServiceState.requestAudioLibraryPermission(original)
+            return ExecutionReport(
+                original,
+                "Please allow Music & Audio access so Alia can search songs saved on your phone.",
+                parsed.intentLabel,
+                true
+            )
+        }
+
+        val tracks = LocalMusicResolver.loadLocalSongs(context)
+        return when (val resolution = LocalMusicResolver.resolve(parsed.query, tracks)) {
+            is MusicResolution.DirectPlay -> {
+                val reply = com.alia.assistant.media.AliaMusicPlayer.playQueue(
+                    context = context,
+                    tracks = resolution.queue,
+                    startIndex = resolution.startIndex
+                )
+                ExecutionReport(original, reply, parsed.intentLabel, true)
+            }
+            is MusicResolution.NeedsClarification -> {
+                val options = resolution.candidates.map { cand ->
+                    ClarificationOption(
+                        id = "song_\${cand.track.id}",
+                        displayName = cand.track.title,
+                        phoneLabel = cand.track.artist,
+                        maskedNumber = cand.track.album.ifBlank { "Local song" },
+                        rawNumber = "",
+                        trackUri = cand.track.contentUri
+                    )
+                }
+                ExecutionReport(
+                    heardText = original,
+                    replyText = resolution.prompt,
+                    intentLabel = "music_clarification",
+                    matchedAction = true,
+                    clarificationPrompt = resolution.prompt,
+                    clarificationOptions = options
+                )
+            }
+            is MusicResolution.NoMatch -> {
+                val reply = launchMusicAppSearch(context, parsed.query, null)
+                ExecutionReport(original, reply, parsed.intentLabel, true)
+            }
+        }
+    }
+
+    private fun launchMusicAppSearch(context: Context, query: String, appHint: String?): String {
+        val intent = Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH).apply {
+            putExtra(android.app.SearchManager.QUERY, query)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            when (appHint?.lowercase(Locale.US)) {
+                "spotify" -> setPackage("com.spotify.music")
+                "youtube music" -> setPackage("com.google.android.apps.youtube.music")
+                "vlc" -> setPackage("org.videolan.vlc")
+                "boomplay" -> setPackage("com.afmobi.boomplayer")
+                "samsung music" -> setPackage("com.sec.android.app.music")
+            }
+        }
+        val started = runCatching { context.startActivity(intent) }.isSuccess
+        return if (started) {
+            if (appHint != null) "Searching for \$query in \$appHint"
+            else "No local song matched; searching music apps for \$query"
+        } else {
+            "I could not find \\"\$query\\" on your phone or in a music app."
         }
     }
 
@@ -1796,6 +2481,8 @@ object AliaServiceState {
     sealed class PendingPermission {
         data class ContactsAndCall(val originalTranscript: String) : PendingPermission()
         data class ExactAlarm(val originalTranscript: String) : PendingPermission()
+        data class AudioLibrary(val originalTranscript: String) : PendingPermission()
+        data class WriteSettings(val originalTranscript: String) : PendingPermission()
     }
 
     data class State(
@@ -1805,6 +2492,7 @@ object AliaServiceState {
         val lastHeardText: String = "",
         val lastResponseText: String = "",
         val wakeEngineStatus: String = "",
+        val activeWakeLabel: String = "Hey Alia & Alia",
         val micLevel: Float = 0f,
         val peakLevel: Float = 0f,
         val agcActive: Boolean = false,
@@ -1814,6 +2502,8 @@ object AliaServiceState {
         val lastWakeKeyword: String = "",
         val effectiveThreshold: Float = 0.15f,
         val activeEngineName: String = RecognitionEngineMode.AUTO_OFFLINE.label,
+        val offlineVoices: List<com.alia.assistant.voice.OfflineVoiceOption> = emptyList(),
+        val musicSnapshot: com.alia.assistant.media.MusicPlaybackSnapshot = com.alia.assistant.media.MusicPlaybackSnapshot(),
         val lastCandidates: List<RecognitionCandidate> = emptyList(),
         val selectedIntentLabel: String = "",
         val clarificationPrompt: String = "",
@@ -1834,6 +2524,14 @@ object AliaServiceState {
 
     fun requestExactAlarmPermission(transcript: String) {
         _state.update { it.copy(pendingPermissionPrompt = PendingPermission.ExactAlarm(transcript)) }
+    }
+
+    fun requestAudioLibraryPermission(transcript: String) {
+        _state.update { it.copy(pendingPermissionPrompt = PendingPermission.AudioLibrary(transcript)) }
+    }
+
+    fun requestWriteSettingsPermission(transcript: String) {
+        _state.update { it.copy(pendingPermissionPrompt = PendingPermission.WriteSettings(transcript)) }
     }
 
     fun clearPendingPermission() {
@@ -1901,6 +2599,7 @@ class AliaListeningService : Service() {
             it.copy(
                 stoppedByNotificationSwipe = AliaSettingsStore.wasStoppedByNotificationSwipe(applicationContext),
                 effectiveThreshold = AliaSettingsStore.getEffectiveThreshold(applicationContext),
+                activeWakeLabel = AliaSettingsStore.getActiveWakeDisplayLabel(applicationContext),
                 activeEngineName = resolveActiveEngineDisplayName()
             )
         }
@@ -1938,13 +2637,36 @@ class AliaListeningService : Service() {
             }
 
             ACTION_RELOAD_SENSITIVITY -> {
+                wakeFeedbackHelper.applySavedVoice()
                 AliaServiceState.updateState {
                     it.copy(
                         effectiveThreshold = AliaSettingsStore.getEffectiveThreshold(applicationContext),
-                        activeEngineName = resolveActiveEngineDisplayName()
+                        activeWakeLabel = AliaSettingsStore.getActiveWakeDisplayLabel(applicationContext),
+                        activeEngineName = resolveActiveEngineDisplayName(),
+                        offlineVoices = wakeFeedbackHelper.getOfflineVoiceOptions()
                     )
                 }
                 wakeWordEngine.reloadSensitivity()
+                return START_STICKY
+            }
+
+            ACTION_TEST_VOICE -> {
+                wakeFeedbackHelper.applySavedVoice()
+                AliaServiceState.updateState {
+                    it.copy(offlineVoices = wakeFeedbackHelper.getOfflineVoiceOptions())
+                }
+                wakeFeedbackHelper.testCurrentVoice()
+                return START_STICKY
+            }
+
+            ACTION_MUSIC_CONTROL -> {
+                when (intent.getStringExtra(EXTRA_MUSIC_CMD)) {
+                    "pause" -> com.alia.assistant.media.AliaMusicPlayer.pause(manual = true)
+                    "resume" -> com.alia.assistant.media.AliaMusicPlayer.resume()
+                    "next" -> com.alia.assistant.media.AliaMusicPlayer.next(applicationContext)
+                    "previous" -> com.alia.assistant.media.AliaMusicPlayer.previous(applicationContext)
+                    "stop" -> com.alia.assistant.media.AliaMusicPlayer.stop()
+                }
                 return START_STICKY
             }
 
@@ -2051,6 +2773,8 @@ class AliaListeningService : Service() {
             val engineLabel = resolveActiveEngineDisplayName()
 
             wakeWordEngine.markCommandPending()
+            // Pause active local music so speaker audio does not pollute the mic during the command window
+            com.alia.assistant.media.AliaMusicPlayer.pauseForVoiceCommand()
             AliaServiceState.updateState {
                 it.copy(
                     phase = ListeningPhase.COMMAND_WINDOW,
@@ -2132,6 +2856,7 @@ class AliaListeningService : Service() {
 
             if (report.clarificationOptions.isNotEmpty()) {
                 val isAppClarification = report.clarificationOptions.any { !it.packageName.isNullOrBlank() }
+                val isMusicClarification = report.clarificationOptions.any { !it.trackUri.isNullOrBlank() }
                 AliaServiceState.updateState {
                     it.copy(
                         phase = ListeningPhase.NEEDS_CLARIFICATION,
@@ -2156,19 +2881,24 @@ class AliaListeningService : Service() {
                             when (val sel = LocalIntentMatcher.resolveClarificationReply(cand.text, activeOptions)) {
                                 is LocalIntentMatcher.ClarificationSelection.Selected -> {
                                     val reply = LocalIntentMatcher.openClarificationOption(applicationContext, sel.option)
-                                    finishClarificationState(
-                                        cand.text,
-                                        reply,
-                                        if (sel.option.packageName != null) "app_clarified" else "call_clarified"
-                                    )
+                                    val tag = when {
+                                        sel.option.trackUri != null -> "music_clarified"
+                                        sel.option.packageName != null -> "app_clarified"
+                                        else -> "call_clarified"
+                                    }
+                                    finishClarificationState(cand.text, reply, tag)
                                     handled = true
                                     break
                                 }
                                 is LocalIntentMatcher.ClarificationSelection.Cancelled -> {
                                     finishClarificationState(
                                         cand.text,
-                                        if (isAppClarification) "Cancelled." else "Call cancelled.",
-                                        if (isAppClarification) "app_cancelled" else "call_cancelled"
+                                        if (isAppClarification || isMusicClarification) "Cancelled." else "Call cancelled.",
+                                        when {
+                                            isMusicClarification -> "music_cancelled"
+                                            isAppClarification -> "app_cancelled"
+                                            else -> "call_cancelled"
+                                        }
                                     )
                                     handled = true
                                     break
@@ -2179,10 +2909,10 @@ class AliaListeningService : Service() {
                         if (!handled) {
                             AliaServiceState.updateState {
                                 it.copy(
-                                    lastResponseText = if (isAppClarification) {
-                                        "Tap an app below to open, or say cancel."
-                                    } else {
-                                        "Tap a contact below to call, or say cancel."
+                                    lastResponseText = when {
+                                        isMusicClarification -> "Tap a song below to play, or say cancel."
+                                        isAppClarification -> "Tap an app below to open, or say cancel."
+                                        else -> "Tap a contact below to call, or say cancel."
                                     }
                                 )
                             }
@@ -2275,19 +3005,26 @@ class AliaListeningService : Service() {
         val options = AliaServiceState.state.value.clarificationOptions
         val selected = options.getOrNull(index) ?: return
         val reply = LocalIntentMatcher.openClarificationOption(applicationContext, selected)
-        finishClarificationState(
-            "Selected \${selected.displayName}",
-            reply,
-            if (selected.packageName != null) "app_clarified" else "call_clarified"
-        )
+        val tag = when {
+            selected.trackUri != null -> "music_clarified"
+            selected.packageName != null -> "app_clarified"
+            else -> "call_clarified"
+        }
+        finishClarificationState("Selected \${selected.displayName}", reply, tag)
     }
 
     private fun cancelPendingClarification() {
-        val isApp = AliaServiceState.state.value.clarificationOptions.any { !it.packageName.isNullOrBlank() }
+        val opts = AliaServiceState.state.value.clarificationOptions
+        val isApp = opts.any { !it.packageName.isNullOrBlank() }
+        val isMusic = opts.any { !it.trackUri.isNullOrBlank() }
         finishClarificationState(
             "Cancelled",
-            if (isApp) "Cancelled." else "Call cancelled.",
-            if (isApp) "app_cancelled" else "call_cancelled"
+            if (isApp || isMusic) "Cancelled." else "Call cancelled.",
+            when {
+                isMusic -> "music_cancelled"
+                isApp -> "app_cancelled"
+                else -> "call_cancelled"
+            }
         )
     }
 
@@ -2307,6 +3044,11 @@ class AliaListeningService : Service() {
 
     private fun returnToWakeListening(keepClarificationCard: Boolean = false) {
         wakeWordEngine.clearCommandPending()
+        if (AliaServiceState.state.value.selectedIntentLabel !in setOf("music_pause", "music_stop")) {
+            com.alia.assistant.media.AliaMusicPlayer.resumeAfterVoiceCommandIfPaused()
+        } else {
+            com.alia.assistant.media.AliaMusicPlayer.clearVoicePauseFlag()
+        }
         if (wakeWordEngine.isLoopActive()) {
             updateNotificationText("Alia is listening... Tap to open")
             AliaServiceState.updateState {
@@ -2384,9 +3126,12 @@ class AliaListeningService : Service() {
         private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
         private const val ACTION_RELOAD_SENSITIVITY = "com.alia.assistant.RELOAD_SENSITIVITY"
         private const val ACTION_RESET_CALIBRATION = "com.alia.assistant.RESET_CALIBRATION"
+        private const val ACTION_TEST_VOICE = "com.alia.assistant.TEST_VOICE"
+        private const val ACTION_MUSIC_CONTROL = "com.alia.assistant.MUSIC_CONTROL"
         private const val ACTION_SELECT_CLARIFICATION = "com.alia.assistant.SELECT_CLARIFICATION"
         private const val ACTION_CANCEL_CLARIFICATION = "com.alia.assistant.CANCEL_CLARIFICATION"
         private const val EXTRA_OPTION_INDEX = "option_index"
+        private const val EXTRA_MUSIC_CMD = "music_cmd"
 
         fun start(context: Context) {
             runCatching {
@@ -2408,6 +3153,25 @@ class AliaListeningService : Service() {
             runCatching {
                 val intent = Intent(context, AliaListeningService::class.java).apply {
                     action = ACTION_RELOAD_SENSITIVITY
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun testVoice(context: Context) {
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_TEST_VOICE
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun sendMusicControl(context: Context, command: String) {
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_MUSIC_CONTROL
+                    putExtra(EXTRA_MUSIC_CMD, command)
                 }
                 ContextCompat.startForegroundService(context, intent)
             }

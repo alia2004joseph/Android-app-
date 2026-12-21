@@ -4,6 +4,7 @@ import {
   ContactAlias,
   ContactRecord,
   InstalledAppEntry,
+  MusicTrack,
   PhoneNumberEntry,
 } from '../types/alia';
 
@@ -36,8 +37,26 @@ export type AppResolutionResult =
     }
   | { kind: 'none' };
 
+export type MusicResolutionResult =
+  | { kind: 'direct'; track: MusicTrack; queue: MusicTrack[]; startIndex: number; score: number; reason: string }
+  | { kind: 'clarify'; prompt: string; options: ClarificationOption[] }
+  | { kind: 'none'; query: string };
+
+export type MusicControlAction = 'pause' | 'resume' | 'next' | 'previous' | 'stop';
+
+export type BrightnessMode = 'up' | 'down' | 'max' | 'min' | 'set';
+
 export type MatchedIntent =
   | { kind: 'flashlight'; enabled: boolean | 'toggle'; intentLabel: string }
+  | { kind: 'brightness'; mode: BrightnessMode; percent?: number; intentLabel: string }
+  | { kind: 'music_control'; action: MusicControlAction; intentLabel: string }
+  | {
+      kind: 'play_music';
+      query: string;
+      targetApp?: string;
+      resolution: MusicResolutionResult;
+      intentLabel: string;
+    }
   | { kind: 'time'; intentLabel: string }
   | { kind: 'date'; intentLabel: string }
   | { kind: 'battery'; intentLabel: string }
@@ -64,6 +83,49 @@ export type MatchedIntent =
     }
   | { kind: 'set_alarm'; timeLabel: string; hour24: number; minute: number; intentLabel: string }
   | { kind: 'unknown'; rawText: string; intentLabel: string };
+
+export const SIMULATED_MUSIC_LIBRARY: MusicTrack[] = [
+  {
+    id: 'm1',
+    title: 'Kampala Rain',
+    artist: 'Eddy Kenzo',
+    album: 'Roots',
+    uri: 'content://media/external/audio/media/1',
+    durationSec: 210,
+  },
+  {
+    id: 'm2',
+    title: 'Morning Star',
+    artist: 'Sheebah',
+    album: 'Queen',
+    uri: 'content://media/external/audio/media/2',
+    durationSec: 198,
+  },
+  {
+    id: 'm3',
+    title: 'City Lights',
+    artist: 'Azawi',
+    album: 'African Music',
+    uri: 'content://media/external/audio/media/3',
+    durationSec: 205,
+  },
+  {
+    id: 'm4',
+    title: 'City Nights',
+    artist: 'Azawi',
+    album: 'African Music',
+    uri: 'content://media/external/audio/media/4',
+    durationSec: 202,
+  },
+  {
+    id: 'm5',
+    title: 'Sitya Loss',
+    artist: 'Eddy Kenzo',
+    album: 'Sitya',
+    uri: 'content://media/external/audio/media/5',
+    durationSec: 224,
+  },
+];
 
 export const OFFLINE_CONTACTS: ContactRecord[] = [
   {
@@ -120,6 +182,30 @@ export const SUPPORTED_COMMANDS: CommandDefinition[] = [
     phrase: 'Lights off',
     description: 'Also understands "light off", "kill the light", or "torch off".',
     permissionNote: 'No extra permission needed',
+  },
+  {
+    id: 'play_local_song',
+    phrase: 'Play Kampala',
+    description: 'Searches songs saved on your phone offline with built-in Pause / Next / Stop controls.',
+    permissionNote: 'Asks READ_MEDIA_AUDIO on first music search',
+  },
+  {
+    id: 'play_music_app',
+    phrase: 'Play Eddy Kenzo on Spotify',
+    description: 'Hands off search to Spotify, YouTube Music, VLC, Boomplay, or Samsung Music.',
+    permissionNote: 'Uses MEDIA_PLAY_FROM_SEARCH (no internet in Alia)',
+  },
+  {
+    id: 'music_controls',
+    phrase: 'Pause music',
+    description: 'Also understands "resume", "next song", "previous song", and "stop music".',
+    permissionNote: 'Built-in offline queue controller',
+  },
+  {
+    id: 'brightness',
+    phrase: 'Set brightness to 50 percent',
+    description: 'Also understands "increase brightness", "dim screen", "max brightness", or "minimum brightness".',
+    permissionNote: 'Asks WRITE_SETTINGS on first brightness command',
   },
   {
     id: 'battery',
@@ -719,6 +805,108 @@ export function resolveLocalApp(
   };
 }
 
+export function resolveLocalMusic(
+  rawQuery: string,
+  tracks: MusicTrack[] = SIMULATED_MUSIC_LIBRARY,
+): MusicResolutionResult {
+  const query = normalizeName(rawQuery);
+  if (!query || tracks.length === 0) return { kind: 'none', query: rawQuery.trim() };
+
+  const ranked = tracks
+    .map((track) => {
+      const titleNorm = normalizeName(track.title);
+      const artistNorm = normalizeName(track.artist);
+      const combinedNorm = `${titleNorm} ${artistNorm}`.trim();
+      let score = 0;
+      let reason = 'fuzzy';
+      const consider = (val: number, why: string) => {
+        if (val > score) {
+          score = val;
+          reason = why;
+        }
+      };
+
+      if (query === titleNorm) consider(1.0, 'exact title');
+      if (query === artistNorm && artistNorm !== 'unknown artist') consider(0.88, 'exact artist');
+      if (query === combinedNorm) consider(0.98, 'exact title and artist');
+      if (titleNorm.startsWith(query) && query.length >= 3) consider(0.84, 'title prefix');
+      else if (titleNorm.includes(query) && query.length >= 3) consider(0.76, 'title match');
+      if (artistNorm !== 'unknown artist' && artistNorm.includes(query) && query.length >= 3) {
+        consider(0.78, 'artist match');
+      }
+
+      const qTokens = query.split(' ').filter(Boolean);
+      const tTokens = titleNorm.split(' ').filter(Boolean);
+      const cTokens = combinedNorm.split(' ').filter(Boolean);
+
+      if (qTokens.length > 0 && tTokens.length > 0) {
+        const titleHits = qTokens.filter((qt) =>
+          tTokens.some((tt) => tt === qt || (qt.length >= 3 && similarity(qt, tt) >= 0.84)),
+        ).length;
+        if (titleHits > 0) {
+          consider(
+            0.6 + (titleHits / Math.max(qTokens.length, tTokens.length)) * 0.2 + (titleHits / qTokens.length) * 0.14,
+            'title tokens',
+          );
+        }
+      }
+      if (qTokens.length >= 2 && cTokens.length > 0) {
+        const cHits = qTokens.filter((qt) =>
+          cTokens.some((ct) => ct === qt || (qt.length >= 3 && similarity(qt, ct) >= 0.84)),
+        ).length;
+        if (cHits === qTokens.length) consider(0.86, 'title+artist tokens');
+      }
+
+      const tSim = similarity(query, titleNorm);
+      if (tSim >= 0.68) consider(tSim * 0.92, 'fuzzy title');
+
+      const qPh = phoneticKey(query);
+      const tPh = phoneticKey(titleNorm);
+      if (qPh && tPh && qPh === tPh) consider(0.8, 'phonetic title');
+
+      return { track, score: Math.min(1, score), reason };
+    })
+    .filter((item) => item.score >= 0.62)
+    .sort((a, b) => b.score - a.score);
+
+  if (ranked.length === 0) return { kind: 'none', query: rawQuery.trim() };
+
+  const top = ranked[0];
+  const second = ranked[1];
+  const marginOk = !second || top.score - second.score >= 0.14;
+
+  if (top.score >= 0.8 && marginOk) {
+    const startIndex = tracks.findIndex((t) => t.id === top.track.id);
+    return {
+      kind: 'direct',
+      track: top.track,
+      queue: tracks,
+      startIndex: startIndex >= 0 ? startIndex : 0,
+      score: top.score,
+      reason: top.reason,
+    };
+  }
+
+  const close = ranked.filter((item) => top.score - item.score <= 0.16).slice(0, 3);
+  const prompt =
+    close.length >= 2
+      ? `Which song did you mean: ${close.slice(0, 2).map((c) => c.track.title).join(' or ')}?`
+      : `Did you mean ${top.track.title} by ${top.track.artist}?`;
+
+  return {
+    kind: 'clarify',
+    prompt,
+    options: close.map((c) => ({
+      id: `track_${c.track.id}`,
+      displayName: c.track.title,
+      phoneLabel: `${c.track.artist}${c.track.album ? ` · ${c.track.album}` : ''}`,
+      maskedNumber: c.track.album,
+      rawNumber: '',
+      trackUri: c.track.uri,
+    })),
+  };
+}
+
 export function resolveClarificationText(
   reply: string,
   options: ClarificationOption[],
@@ -728,7 +916,7 @@ export function resolveClarificationText(
   if (/\b(no|cancel|stop|never mind|abort|wrong)\b/.test(lower)) {
     return { action: 'cancelled' };
   }
-  if (options.length === 1 && /\b(yes|yeah|yep|correct|confirm|dial|open|launch)\b/.test(lower)) {
+  if (options.length === 1 && /\b(yes|yeah|yep|correct|confirm|dial|open|launch|play)\b/.test(lower)) {
     return { action: 'selected', option: options[0] };
   }
   if (/\b(third|3rd|option 3|option three)\b/.test(lower) && options[2]) {
@@ -841,6 +1029,7 @@ export function matchLocalIntent(
   aliases: ContactAlias[] = [],
   appAliases: AppAlias[] = [],
   installedApps: InstalledAppEntry[] = SIMULATED_INSTALLED_APPS,
+  musicLibrary: MusicTrack[] = SIMULATED_MUSIC_LIBRARY,
 ): MatchedIntent {
   const cleanedWake = rawTranscript
     .trim()
@@ -902,6 +1091,85 @@ export function matchLocalIntent(
       lower === 'close');
   if (isCloseAppPhrase) {
     return { kind: 'close_app', intentLabel: 'close_app' };
+  }
+
+  // 0d. Screen brightness (checked before flashlight/volume)
+  if (
+    lower.includes('brightness') ||
+    lower.includes('dim screen') ||
+    lower.includes('dim the screen') ||
+    lower.includes('brighter') ||
+    lower.includes('darker screen')
+  ) {
+    if (lower.includes('max brightness') || lower.includes('full brightness') || lower.includes('brightness max')) {
+      return { kind: 'brightness', mode: 'max', percent: 100, intentLabel: 'brightness_max' };
+    }
+    if (lower.includes('min brightness') || lower.includes('minimum brightness') || lower.includes('lowest brightness')) {
+      return { kind: 'brightness', mode: 'min', percent: 5, intentLabel: 'brightness_min' };
+    }
+    const pctMatch = normalizeSpokenNumbers(lower).match(/(\d{1,3})\s*(?:%|percent)?/);
+    if (pctMatch && (lower.includes('set') || lower.includes('to ') || lower.includes('%') || lower.includes('percent'))) {
+      const clamped = Math.max(5, Math.min(100, parseInt(pctMatch[1], 10)));
+      return { kind: 'brightness', mode: 'set', percent: clamped, intentLabel: 'brightness_set' };
+    }
+    if (
+      lower.includes('down') ||
+      lower.includes('lower') ||
+      lower.includes('decrease') ||
+      lower.includes('dim') ||
+      lower.includes('reduce') ||
+      lower.includes('darker')
+    ) {
+      return { kind: 'brightness', mode: 'down', intentLabel: 'brightness_down' };
+    }
+    return { kind: 'brightness', mode: 'up', intentLabel: 'brightness_up' };
+  }
+
+  // 0e. Music playback controls & song search
+  if (/^(?:pause|pause\s+(?:the\s+)?(?:music|song|track|playback))$/.test(lower)) {
+    return { kind: 'music_control', action: 'pause', intentLabel: 'music_pause' };
+  }
+  if (/^(?:resume|continue|unpause)(?:\s+(?:the\s+)?(?:music|song|track|playback))?$/.test(lower)) {
+    return { kind: 'music_control', action: 'resume', intentLabel: 'music_resume' };
+  }
+  if (/^(?:stop\s+(?:the\s+)?(?:music|song|track|playing|playback)|stop\s+playing)$/.test(lower)) {
+    return { kind: 'music_control', action: 'stop', intentLabel: 'music_stop' };
+  }
+  if (/^(?:next|skip)(?:\s+(?:the\s+)?(?:song|track|music))?$/.test(lower)) {
+    return { kind: 'music_control', action: 'next', intentLabel: 'music_next' };
+  }
+  if (/^(?:previous|prev|last\s+song|previous\s+song|previous\s+track|back\s+song)$/.test(lower)) {
+    return { kind: 'music_control', action: 'previous', intentLabel: 'music_previous' };
+  }
+
+  const playAppMatch = cleaned.match(
+    /^play\s+(.+?)\s+(?:on|in|with|using)\s+(spotify|youtube\s+music|vlc|boomplay|samsung\s+music)$/i,
+  );
+  if (playAppMatch) {
+    const query = playAppMatch[1].replace(/^(?:the\s+song\s+|song\s+|track\s+)/i, '').trim();
+    const targetApp = playAppMatch[2].toLowerCase().trim();
+    if (query) {
+      return {
+        kind: 'play_music',
+        query,
+        targetApp,
+        resolution: { kind: 'none', query },
+        intentLabel: 'play_music_app',
+      };
+    }
+  }
+  const playMatch = cleaned.match(/^play\s+(?:the\s+song\s+|song\s+|track\s+|music\s+)?(.+)$/i);
+  if (playMatch) {
+    const query = playMatch[1].trim();
+    if (query) {
+      const resolution = resolveLocalMusic(query, musicLibrary);
+      return {
+        kind: 'play_music',
+        query,
+        resolution,
+        intentLabel: resolution.kind === 'clarify' ? 'music_clarification' : 'play_music',
+      };
+    }
   }
 
   // 1. Lights / Flashlight

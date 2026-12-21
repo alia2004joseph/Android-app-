@@ -339,6 +339,10 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
             "chrome", "camera", "messages", "sms",
             "calculator", "gallery", "photos", "music", "clock", "settings", "wifi", "bluetooth", "dialer",
             "data", "mobile data", "data connection", "cellular", "internet", "network", "control panel", "internet panel",
+            "play", "song", "songs", "track", "pause", "pause music", "resume", "resume music", "stop music",
+            "next song", "previous song", "skip", "spotify", "youtube music", "vlc",
+            "brightness", "brightness up", "brightness down", "increase brightness", "lower brightness",
+            "dim", "dim screen", "brighter", "darker", "screen", "maximum", "minimum", "percent",
             "what is", "plus", "minus", "times", "multiplied by", "divided by", "over",
             "hi", "hello", "good morning", "good afternoon", "good evening", "how are you", "thank you", "help",
             "hour", "hours", "minute", "minutes", "second", "seconds", "am", "pm", "o'clock",
@@ -375,6 +379,11 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
 
         // Inject cached launchable installed app name tokens discovered via <queries>
         for (token in com.alia.assistant.intent.InstalledAppResolver.getCachedGrammarTokens(context, maxTokens = 160)) {
+            phrases.add(token)
+        }
+
+        // Inject cached local music title/artist words when audio permission is granted
+        for (token in com.alia.assistant.intent.LocalMusicResolver.getCachedGrammarTokens(context, maxTokens = 120)) {
             phrases.add(token)
         }
 

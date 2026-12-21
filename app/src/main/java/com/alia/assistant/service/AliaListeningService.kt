@@ -45,6 +45,8 @@ object AliaServiceState {
     sealed class PendingPermission {
         data class ContactsAndCall(val originalTranscript: String) : PendingPermission()
         data class ExactAlarm(val originalTranscript: String) : PendingPermission()
+        data class AudioLibrary(val originalTranscript: String) : PendingPermission()
+        data class WriteSettings(val originalTranscript: String) : PendingPermission()
     }
 
     data class State(
@@ -54,6 +56,7 @@ object AliaServiceState {
         val lastHeardText: String = "",
         val lastResponseText: String = "",
         val wakeEngineStatus: String = "",
+        val activeWakeLabel: String = "Hey Alia & Alia",
         val micLevel: Float = 0f,
         val peakLevel: Float = 0f,
         val agcActive: Boolean = false,
@@ -63,6 +66,8 @@ object AliaServiceState {
         val lastWakeKeyword: String = "",
         val effectiveThreshold: Float = 0.15f,
         val activeEngineName: String = RecognitionEngineMode.AUTO_OFFLINE.label,
+        val offlineVoices: List<com.alia.assistant.voice.OfflineVoiceOption> = emptyList(),
+        val musicSnapshot: com.alia.assistant.media.MusicPlaybackSnapshot = com.alia.assistant.media.MusicPlaybackSnapshot(),
         val lastCandidates: List<RecognitionCandidate> = emptyList(),
         val selectedIntentLabel: String = "",
         val clarificationPrompt: String = "",
@@ -83,6 +88,14 @@ object AliaServiceState {
 
     fun requestExactAlarmPermission(transcript: String) {
         _state.update { it.copy(pendingPermissionPrompt = PendingPermission.ExactAlarm(transcript)) }
+    }
+
+    fun requestAudioLibraryPermission(transcript: String) {
+        _state.update { it.copy(pendingPermissionPrompt = PendingPermission.AudioLibrary(transcript)) }
+    }
+
+    fun requestWriteSettingsPermission(transcript: String) {
+        _state.update { it.copy(pendingPermissionPrompt = PendingPermission.WriteSettings(transcript)) }
     }
 
     fun clearPendingPermission() {
@@ -150,6 +163,7 @@ class AliaListeningService : Service() {
             it.copy(
                 stoppedByNotificationSwipe = AliaSettingsStore.wasStoppedByNotificationSwipe(applicationContext),
                 effectiveThreshold = AliaSettingsStore.getEffectiveThreshold(applicationContext),
+                activeWakeLabel = AliaSettingsStore.getActiveWakeDisplayLabel(applicationContext),
                 activeEngineName = resolveActiveEngineDisplayName()
             )
         }
@@ -187,13 +201,36 @@ class AliaListeningService : Service() {
             }
 
             ACTION_RELOAD_SENSITIVITY -> {
+                wakeFeedbackHelper.applySavedVoice()
                 AliaServiceState.updateState {
                     it.copy(
                         effectiveThreshold = AliaSettingsStore.getEffectiveThreshold(applicationContext),
-                        activeEngineName = resolveActiveEngineDisplayName()
+                        activeWakeLabel = AliaSettingsStore.getActiveWakeDisplayLabel(applicationContext),
+                        activeEngineName = resolveActiveEngineDisplayName(),
+                        offlineVoices = wakeFeedbackHelper.getOfflineVoiceOptions()
                     )
                 }
                 wakeWordEngine.reloadSensitivity()
+                return START_STICKY
+            }
+
+            ACTION_TEST_VOICE -> {
+                wakeFeedbackHelper.applySavedVoice()
+                AliaServiceState.updateState {
+                    it.copy(offlineVoices = wakeFeedbackHelper.getOfflineVoiceOptions())
+                }
+                wakeFeedbackHelper.testCurrentVoice()
+                return START_STICKY
+            }
+
+            ACTION_MUSIC_CONTROL -> {
+                when (intent.getStringExtra(EXTRA_MUSIC_CMD)) {
+                    "pause" -> com.alia.assistant.media.AliaMusicPlayer.pause(manual = true)
+                    "resume" -> com.alia.assistant.media.AliaMusicPlayer.resume()
+                    "next" -> com.alia.assistant.media.AliaMusicPlayer.next(applicationContext)
+                    "previous" -> com.alia.assistant.media.AliaMusicPlayer.previous(applicationContext)
+                    "stop" -> com.alia.assistant.media.AliaMusicPlayer.stop()
+                }
                 return START_STICKY
             }
 
@@ -300,6 +337,8 @@ class AliaListeningService : Service() {
             val engineLabel = resolveActiveEngineDisplayName()
 
             wakeWordEngine.markCommandPending()
+            // Pause active local music so speaker audio does not pollute the mic during the command window
+            com.alia.assistant.media.AliaMusicPlayer.pauseForVoiceCommand()
             AliaServiceState.updateState {
                 it.copy(
                     phase = ListeningPhase.COMMAND_WINDOW,
@@ -381,6 +420,7 @@ class AliaListeningService : Service() {
 
             if (report.clarificationOptions.isNotEmpty()) {
                 val isAppClarification = report.clarificationOptions.any { !it.packageName.isNullOrBlank() }
+                val isMusicClarification = report.clarificationOptions.any { !it.trackUri.isNullOrBlank() }
                 AliaServiceState.updateState {
                     it.copy(
                         phase = ListeningPhase.NEEDS_CLARIFICATION,
@@ -405,19 +445,24 @@ class AliaListeningService : Service() {
                             when (val sel = LocalIntentMatcher.resolveClarificationReply(cand.text, activeOptions)) {
                                 is LocalIntentMatcher.ClarificationSelection.Selected -> {
                                     val reply = LocalIntentMatcher.openClarificationOption(applicationContext, sel.option)
-                                    finishClarificationState(
-                                        cand.text,
-                                        reply,
-                                        if (sel.option.packageName != null) "app_clarified" else "call_clarified"
-                                    )
+                                    val tag = when {
+                                        sel.option.trackUri != null -> "music_clarified"
+                                        sel.option.packageName != null -> "app_clarified"
+                                        else -> "call_clarified"
+                                    }
+                                    finishClarificationState(cand.text, reply, tag)
                                     handled = true
                                     break
                                 }
                                 is LocalIntentMatcher.ClarificationSelection.Cancelled -> {
                                     finishClarificationState(
                                         cand.text,
-                                        if (isAppClarification) "Cancelled." else "Call cancelled.",
-                                        if (isAppClarification) "app_cancelled" else "call_cancelled"
+                                        if (isAppClarification || isMusicClarification) "Cancelled." else "Call cancelled.",
+                                        when {
+                                            isMusicClarification -> "music_cancelled"
+                                            isAppClarification -> "app_cancelled"
+                                            else -> "call_cancelled"
+                                        }
                                     )
                                     handled = true
                                     break
@@ -428,10 +473,10 @@ class AliaListeningService : Service() {
                         if (!handled) {
                             AliaServiceState.updateState {
                                 it.copy(
-                                    lastResponseText = if (isAppClarification) {
-                                        "Tap an app below to open, or say cancel."
-                                    } else {
-                                        "Tap a contact below to call, or say cancel."
+                                    lastResponseText = when {
+                                        isMusicClarification -> "Tap a song below to play, or say cancel."
+                                        isAppClarification -> "Tap an app below to open, or say cancel."
+                                        else -> "Tap a contact below to call, or say cancel."
                                     }
                                 )
                             }
@@ -524,19 +569,26 @@ class AliaListeningService : Service() {
         val options = AliaServiceState.state.value.clarificationOptions
         val selected = options.getOrNull(index) ?: return
         val reply = LocalIntentMatcher.openClarificationOption(applicationContext, selected)
-        finishClarificationState(
-            "Selected ${selected.displayName}",
-            reply,
-            if (selected.packageName != null) "app_clarified" else "call_clarified"
-        )
+        val tag = when {
+            selected.trackUri != null -> "music_clarified"
+            selected.packageName != null -> "app_clarified"
+            else -> "call_clarified"
+        }
+        finishClarificationState("Selected ${selected.displayName}", reply, tag)
     }
 
     private fun cancelPendingClarification() {
-        val isApp = AliaServiceState.state.value.clarificationOptions.any { !it.packageName.isNullOrBlank() }
+        val opts = AliaServiceState.state.value.clarificationOptions
+        val isApp = opts.any { !it.packageName.isNullOrBlank() }
+        val isMusic = opts.any { !it.trackUri.isNullOrBlank() }
         finishClarificationState(
             "Cancelled",
-            if (isApp) "Cancelled." else "Call cancelled.",
-            if (isApp) "app_cancelled" else "call_cancelled"
+            if (isApp || isMusic) "Cancelled." else "Call cancelled.",
+            when {
+                isMusic -> "music_cancelled"
+                isApp -> "app_cancelled"
+                else -> "call_cancelled"
+            }
         )
     }
 
@@ -556,6 +608,11 @@ class AliaListeningService : Service() {
 
     private fun returnToWakeListening(keepClarificationCard: Boolean = false) {
         wakeWordEngine.clearCommandPending()
+        if (AliaServiceState.state.value.selectedIntentLabel !in setOf("music_pause", "music_stop")) {
+            com.alia.assistant.media.AliaMusicPlayer.resumeAfterVoiceCommandIfPaused()
+        } else {
+            com.alia.assistant.media.AliaMusicPlayer.clearVoicePauseFlag()
+        }
         if (wakeWordEngine.isLoopActive()) {
             updateNotificationText("Alia is listening... Tap to open")
             AliaServiceState.updateState {
@@ -633,9 +690,12 @@ class AliaListeningService : Service() {
         private const val ACTION_TEST_WAKE_WORD = "com.alia.assistant.TEST_WAKE_WORD"
         private const val ACTION_RELOAD_SENSITIVITY = "com.alia.assistant.RELOAD_SENSITIVITY"
         private const val ACTION_RESET_CALIBRATION = "com.alia.assistant.RESET_CALIBRATION"
+        private const val ACTION_TEST_VOICE = "com.alia.assistant.TEST_VOICE"
+        private const val ACTION_MUSIC_CONTROL = "com.alia.assistant.MUSIC_CONTROL"
         private const val ACTION_SELECT_CLARIFICATION = "com.alia.assistant.SELECT_CLARIFICATION"
         private const val ACTION_CANCEL_CLARIFICATION = "com.alia.assistant.CANCEL_CLARIFICATION"
         private const val EXTRA_OPTION_INDEX = "option_index"
+        private const val EXTRA_MUSIC_CMD = "music_cmd"
 
         fun start(context: Context) {
             runCatching {
@@ -657,6 +717,25 @@ class AliaListeningService : Service() {
             runCatching {
                 val intent = Intent(context, AliaListeningService::class.java).apply {
                     action = ACTION_RELOAD_SENSITIVITY
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun testVoice(context: Context) {
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_TEST_VOICE
+                }
+                ContextCompat.startForegroundService(context, intent)
+            }
+        }
+
+        fun sendMusicControl(context: Context, command: String) {
+            runCatching {
+                val intent = Intent(context, AliaListeningService::class.java).apply {
+                    action = ACTION_MUSIC_CONTROL
+                    putExtra(EXTRA_MUSIC_CMD, command)
                 }
                 ContextCompat.startForegroundService(context, intent)
             }

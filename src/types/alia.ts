@@ -4,7 +4,9 @@ export type PermissionKey =
   | 'readContacts'
   | 'callPhone'
   | 'scheduleExactAlarm'
-  | 'displayOverApps';
+  | 'displayOverApps'
+  | 'readAudio'
+  | 'writeSettings';
 
 export type PermissionsState = Record<PermissionKey, boolean>;
 
@@ -21,6 +23,33 @@ export type ListeningPhase =
 export type HandsetTab = 'assistant' | 'commands' | 'voice' | 'settings';
 
 export type WakeSensitivityPreset = 'quiet' | 'balanced' | 'noisy';
+
+export type WakeWordPresetId =
+  | 'hey_alia_both'
+  | 'hey_alia'
+  | 'hey_nova'
+  | 'hey_buddy'
+  | 'hey_jarvis'
+  | 'custom';
+
+export type TtsVoiceMode = 'default' | 'female' | 'male';
+
+export interface MusicTrack {
+  id: string;
+  title: string;
+  artist: string;
+  album: string;
+  uri: string;
+  durationSec: number;
+}
+
+export interface MusicPlaybackSnapshot {
+  status: 'idle' | 'playing' | 'paused';
+  currentTitle: string;
+  currentArtist: string;
+  currentIndex: number;
+  queueSize: number;
+}
 
 export type RecognitionEngineMode =
   | 'auto_offline'
@@ -69,6 +98,7 @@ export interface ClarificationOption {
   maskedNumber: string;
   rawNumber: string;
   packageName?: string;
+  trackUri?: string;
 }
 
 export interface AlarmRecord {
@@ -102,6 +132,10 @@ export interface InteractionEntry {
     | 'open_app'
     | 'app_clarification'
     | 'close_app'
+    | 'play_music'
+    | 'music_clarification'
+    | 'music_control'
+    | 'brightness'
     | 'set_alarm'
     | 'permission_required'
     | 'unknown';

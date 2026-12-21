@@ -33,6 +33,12 @@
    - Ranks across saved aliases (*"When I say Chris, I mean Christopher"*), exact/prefix/token matches, edit distance, and phonetic similarity.
    - Automatically dials only clear high-confidence single-number matches; asks for clarification or number choice when ambiguous.
    - Supports local app nicknames (*"When I say chats, open WhatsApp"*) stored strictly on-device in `SharedPreferences`.
+6. **Custom Wake Words, Offline Music Player, Brightness & Voice Picker**:
+   - **Custom Wake Words**: Choose from 5 built-in presets (*Hey Alia & Alia*, *Hey Alia*, *Hey Nova*, *Hey Buddy*, *Hey Jarvis*) or type a custom phrase tokenized 100% offline via `CustomWakeWordEncoder` using the exported `bpe_pieces.txt` table, with automatic rollback to *Hey Alia & Alia* on error.
+   - **Offline Music Search & Built-In Player**: Scans local songs via `MediaStore` (requests `READ_MEDIA_AUDIO` / `READ_EXTERNAL_STORAGE` only when used), fuzzy/phonetic matches titles & artists, plays directly via `AliaMusicPlayer` (Pause, Resume, Next, Previous, Stop + automatic ducking during voice commands), and hands off to installed music apps via `MEDIA_PLAY_FROM_SEARCH` when no local match is found.
+   - **Screen Brightness & Offline Voice Picker**: Adjusts brightness by voice (requests `WRITE_SETTINGS` only when used) and lets you pick Default, Female, Male, or a specific installed offline `TextToSpeech` voice (with pitch fallback if only one English voice is installed).
+7. **Lean Per-CPU Release APKs**:
+   - Builds R8-shrunk **`Alia-arm64-v8a.apk`** (modern 64-bit phones, 2018+) and **`Alia-armeabi-v7a.apk`** (older 32-bit phones), dropping unused `x86`/`x86_64` libraries and duplicate fp32 ONNX files while keeping the exact same cached signing key for seamless updates.
 
 ## Optional Accent Experiment: Indian-English Vosk Model
 `vosk-model-small-en-in-0.4` (~36 MB, Apache 2.0) exists on Alpha Cephei and can be tested for Ugandan/Commonwealth English vowels if desired. To test it without modifying the default `en-us` build:

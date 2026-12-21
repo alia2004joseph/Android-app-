@@ -24,8 +24,11 @@ import androidx.compose.ui.unit.sp
 import com.alia.assistant.service.AliaServiceState
 import com.alia.assistant.voice.AliaSettingsStore
 import com.alia.assistant.voice.AndroidOnDeviceSpeechEngine
+import com.alia.assistant.voice.CustomWakeWordEncoder
 import com.alia.assistant.voice.RecognitionEngineMode
+import com.alia.assistant.voice.TtsVoiceMode
 import com.alia.assistant.voice.WakeSensitivityPreset
+import com.alia.assistant.voice.WakeWordPreset
 import java.util.Locale
 
 @Composable
@@ -33,10 +36,16 @@ fun DiagnosticsScreen(
     context: Context,
     serviceState: AliaServiceState.State,
     onSensitivityChanged: () -> Unit,
-    onResetCalibration: () -> Unit
+    onResetCalibration: () -> Unit,
+    onTestVoice: () -> Unit
 ) {
     var selectedPreset by remember { mutableStateOf(AliaSettingsStore.getSensitivityPreset(context)) }
     var customThreshold by remember { mutableStateOf(AliaSettingsStore.getCustomThreshold(context)) }
+    var selectedWakePreset by remember { mutableStateOf(AliaSettingsStore.getWakeWordPreset(context)) }
+    var customWakeInput by remember { mutableStateOf(AliaSettingsStore.getCustomWakePhrase(context)) }
+    var customWakeFeedback by remember { mutableStateOf<String?>(null) }
+    var selectedVoiceMode by remember { mutableStateOf(AliaSettingsStore.getTtsVoiceMode(context)) }
+    var selectedVoiceName by remember { mutableStateOf(AliaSettingsStore.getTtsVoiceName(context)) }
     var selectedEngine by remember { mutableStateOf(AliaSettingsStore.getEngineMode(context)) }
     var debugLoggingEnabled by remember { mutableStateOf(AliaSettingsStore.isTextDebugLoggingEnabled(context)) }
     var debugLogPreview by remember { mutableStateOf(AliaSettingsStore.readDebugLog(context)) }
@@ -104,6 +113,111 @@ fun DiagnosticsScreen(
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Reset Wake Counter")
+            }
+        }
+
+        // 1b. Wake Word Picker (Presets + Custom Phrase)
+        DiagnosticCard(title = "Wake Word (Offline)") {
+            Text(
+                text = "Active: ${serviceState.activeWakeLabel}. Non-default presets and custom phrases compile offline via Sherpa-ONNX.",
+                fontSize = 12.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            listOf(
+                WakeWordPreset.HEY_ALIA_BOTH,
+                WakeWordPreset.HEY_ALIA,
+                WakeWordPreset.HEY_NOVA,
+                WakeWordPreset.HEY_BUDDY,
+                WakeWordPreset.HEY_JARVIS
+            ).forEach { wp ->
+                val isSelected = selectedWakePreset == wp
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSelected) AliaColors.VioletAccent.copy(alpha = 0.22f) else AliaColors.ObsidianBg)
+                        .border(
+                            1.dp,
+                            if (isSelected) AliaColors.VioletGlow else AliaColors.BorderHairline,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .clickable {
+                            selectedWakePreset = wp
+                            customWakeFeedback = null
+                            AliaSettingsStore.setWakeWordPreset(context, wp)
+                            onSensitivityChanged()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = wp.label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AliaColors.TextPrimary
+                    )
+                    if (isSelected) {
+                        Text("Active", fontSize = 11.sp, color = AliaColors.VioletGlow, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = customWakeInput,
+                onValueChange = {
+                    customWakeInput = it
+                    customWakeFeedback = null
+                },
+                label = { Text("Custom wake phrase (e.g., Hey Maya)", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Button(
+                onClick = {
+                    val normalized = CustomWakeWordEncoder.normalizePhrase(customWakeInput)
+                    val letters = normalized.count { it in 'A'..'Z' }
+                    val words = normalized.split(" ").filter { it.isNotBlank() }
+                    when {
+                        normalized.isEmpty() -> customWakeFeedback = "Enter English letters for your wake phrase."
+                        letters < 4 -> customWakeFeedback = "Use at least 4 letters so Alia doesn't wake accidentally."
+                        words.size > 4 -> customWakeFeedback = "Keep your wake phrase to 4 words or fewer."
+                        else -> {
+                            selectedWakePreset = WakeWordPreset.CUSTOM
+                            AliaSettingsStore.setCustomWakePhrase(context, customWakeInput.trim())
+                            customWakeFeedback = if (letters == 4) {
+                                "Applied! Short phrase—Balanced or Noisy Space sensitivity recommended."
+                            } else {
+                                "Applied offline. If the engine cannot encode a word, Alia safely reverts to Hey Alia."
+                            }
+                            onSensitivityChanged()
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Text("Apply Wake Word")
+            }
+            if (!customWakeFeedback.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = customWakeFeedback ?: "",
+                    fontSize = 11.sp,
+                    color = AliaColors.VioletGlow
+                )
+            }
+            if (serviceState.wakeEngineStatus.contains("reverted", ignoreCase = true) ||
+                serviceState.wakeEngineStatus.contains("fallback", ignoreCase = true)
+            ) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = serviceState.wakeEngineStatus,
+                    fontSize = 11.sp,
+                    color = Color(0xFFFBBF24)
+                )
             }
         }
 
@@ -233,6 +347,97 @@ fun DiagnosticsScreen(
                         Text("Active", fontSize = 11.sp, color = AliaColors.VioletGlow, fontWeight = FontWeight.Bold)
                     }
                 }
+            }
+        }
+
+        // 3b. Offline Assistant Voice Picker (Male / Female / System Default)
+        DiagnosticCard(title = "Assistant Voice (Offline TTS)") {
+            val matchingOfflineCount = serviceState.offlineVoices.count { it.genderHint == selectedVoiceMode }
+            Text(
+                text = "Only locally installed offline voices are shown—no internet speech packs used.",
+                fontSize = 12.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(TtsVoiceMode.DEFAULT, TtsVoiceMode.FEMALE, TtsVoiceMode.MALE).forEach { mode ->
+                    val isSelected = selectedVoiceMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isSelected) AliaColors.VioletAccent.copy(alpha = 0.25f) else AliaColors.ObsidianBg)
+                            .border(
+                                1.dp,
+                                if (isSelected) AliaColors.VioletGlow else AliaColors.BorderHairline,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable {
+                                selectedVoiceMode = mode
+                                selectedVoiceName = ""
+                                AliaSettingsStore.setTtsVoiceMode(context, mode)
+                                onSensitivityChanged()
+                            }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (mode == TtsVoiceMode.DEFAULT) "Default" else mode.label,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isSelected) AliaColors.VioletGlow else AliaColors.TextPrimary
+                        )
+                    }
+                }
+            }
+            if (selectedVoiceMode != TtsVoiceMode.DEFAULT && matchingOfflineCount == 0 && selectedVoiceName.isBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "No dedicated offline ${selectedVoiceMode.label.lowercase(Locale.US)} voice pack detected on this phone—Alia applies a subtle offline pitch shift instead.",
+                    fontSize = 11.sp,
+                    color = Color(0xFFFBBF24)
+                )
+            }
+            if (serviceState.offlineVoices.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                serviceState.offlineVoices.take(6).forEach { opt ->
+                    val isChosen = selectedVoiceName == opt.name
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isChosen) AliaColors.VioletAccent.copy(alpha = 0.2f) else AliaColors.ObsidianBg)
+                            .border(
+                                1.dp,
+                                if (isChosen) AliaColors.VioletGlow else AliaColors.BorderHairline,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable {
+                                selectedVoiceName = opt.name
+                                AliaSettingsStore.setTtsVoiceName(context, opt.name)
+                                onSensitivityChanged()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(text = opt.label, fontSize = 12.sp, color = AliaColors.TextPrimary)
+                        if (isChosen) {
+                            Text("Selected", fontSize = 10.sp, color = AliaColors.VioletGlow, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = onTestVoice,
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Text("Test Voice")
             }
         }
 

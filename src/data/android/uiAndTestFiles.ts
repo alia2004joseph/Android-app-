@@ -58,6 +58,7 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import com.alia.assistant.intent.LocalIntentMatcher
+import com.alia.assistant.media.PlaybackStatus
 import com.alia.assistant.service.AliaListeningService
 import com.alia.assistant.service.AliaServiceState
 import com.alia.assistant.service.ListeningPhase
@@ -99,6 +100,8 @@ private fun AliaAppRoot() {
 
     var pendingCallCommand by remember { mutableStateOf<String?>(null) }
     var pendingAlarmCommand by remember { mutableStateOf<String?>(null) }
+    var pendingAudioCommand by remember { mutableStateOf<String?>(null) }
+    var pendingWriteSettingsCommand by remember { mutableStateOf<String?>(null) }
     val diagPrefs = remember { context.getSharedPreferences("alia_diag", Context.MODE_PRIVATE) }
     var lastCrashMessage by remember { mutableStateOf(diagPrefs.getString("last_crash", null)) }
 
@@ -155,6 +158,28 @@ private fun AliaAppRoot() {
         }
     }
 
+    val audioPermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val queued = pendingAudioCommand
+        pendingAudioCommand = null
+        if (granted && queued != null) {
+            val report = LocalIntentMatcher.executeBestMatchDetailed(
+                context,
+                listOf(com.alia.assistant.voice.RecognitionCandidate(queued, null))
+            )
+            AliaServiceState.updateState {
+                it.copy(
+                    lastHeardText = report.heardText,
+                    lastResponseText = report.replyText,
+                    selectedIntentLabel = report.intentLabel,
+                    clarificationPrompt = report.clarificationPrompt,
+                    clarificationOptions = report.clarificationOptions
+                )
+            }
+        }
+    }
+
     LaunchedEffect(hasMicPermission) {
         if (hasMicPermission && !serviceState.isServiceRunning && !AliaSettingsStore.wasStoppedByNotificationSwipe(context)) {
             AliaListeningService.start(context)
@@ -168,6 +193,12 @@ private fun AliaAppRoot() {
             }
             is AliaServiceState.PendingPermission.ExactAlarm -> {
                 pendingAlarmCommand = prompt.originalTranscript
+            }
+            is AliaServiceState.PendingPermission.AudioLibrary -> {
+                pendingAudioCommand = prompt.originalTranscript
+            }
+            is AliaServiceState.PendingPermission.WriteSettings -> {
+                pendingWriteSettingsCommand = prompt.originalTranscript
             }
             null -> Unit
         }
@@ -249,10 +280,12 @@ private fun AliaAppRoot() {
                     onRestartService = { AliaListeningService.start(context) },
                     onOpenDiagnostics = { activeTab = AliaTab.DIAGNOSTICS },
                     onSelectClarification = { idx -> AliaListeningService.selectClarificationOption(context, idx) },
-                    onCancelClarification = { AliaListeningService.cancelClarification(context) }
+                    onCancelClarification = { AliaListeningService.cancelClarification(context) },
+                    onMusicControl = { cmd -> AliaListeningService.sendMusicControl(context, cmd) }
                 )
 
                 AliaTab.COMMANDS -> CommandsListScreen(
+                    activeWakeLabel = serviceState.activeWakeLabel,
                     onRunTestPhrase = { phrase ->
                         activeTab = AliaTab.ASSISTANT
                         val report = LocalIntentMatcher.executeBestMatchDetailed(
@@ -275,7 +308,8 @@ private fun AliaAppRoot() {
                     context = context,
                     serviceState = serviceState,
                     onSensitivityChanged = { AliaListeningService.reloadSensitivity(context) },
-                    onResetCalibration = { AliaListeningService.resetCalibrationCounters(context) }
+                    onResetCalibration = { AliaListeningService.resetCalibrationCounters(context) },
+                    onTestVoice = { AliaListeningService.testVoice(context) }
                 )
 
                 AliaTab.SETTINGS -> SettingsAndBatteryScreen(context = context)
@@ -375,6 +409,83 @@ private fun AliaAppRoot() {
                 )
             }
 
+            if (pendingAudioCommand != null) {
+                AlertDialog(
+                    onDismissRequest = {
+                        pendingAudioCommand = null
+                        AliaServiceState.clearPendingPermission()
+                    },
+                    containerColor = AliaColors.SurfaceCard,
+                    titleContentColor = AliaColors.TextPrimary,
+                    textContentColor = AliaColors.TextSecondary,
+                    title = { Text("Allow Music Library Access?") },
+                    text = {
+                        Text(
+                            "Alia searches your saved phone songs strictly offline so she can play music by voice without internet access."
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                AliaServiceState.clearPendingPermission()
+                                val perm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                                    Manifest.permission.READ_MEDIA_AUDIO
+                                } else {
+                                    Manifest.permission.READ_EXTERNAL_STORAGE
+                                }
+                                audioPermissionLauncher.launch(perm)
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+                        ) { Text("Allow Music Access") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            pendingAudioCommand = null
+                            AliaServiceState.clearPendingPermission()
+                        }) { Text("Not now", color = AliaColors.TextSecondary) }
+                    }
+                )
+            }
+
+            if (pendingWriteSettingsCommand != null) {
+                AlertDialog(
+                    onDismissRequest = {
+                        pendingWriteSettingsCommand = null
+                        AliaServiceState.clearPendingPermission()
+                    },
+                    containerColor = AliaColors.SurfaceCard,
+                    titleContentColor = AliaColors.TextPrimary,
+                    textContentColor = AliaColors.TextSecondary,
+                    title = { Text("Allow Screen Brightness Control?") },
+                    text = {
+                        Text(
+                            "Alia needs Modify System Settings permission only when you adjust screen brightness by voice."
+                        )
+                    },
+                    confirmButton = {
+                        Button(
+                            onClick = {
+                                pendingWriteSettingsCommand = null
+                                AliaServiceState.clearPendingPermission()
+                                runCatching {
+                                    val intent = Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS).apply {
+                                        data = Uri.parse("package:\${context.packageName}")
+                                    }
+                                    context.startActivity(intent)
+                                }
+                            },
+                            colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+                        ) { Text("Open Permission") }
+                    },
+                    dismissButton = {
+                        TextButton(onClick = {
+                            pendingWriteSettingsCommand = null
+                            AliaServiceState.clearPendingPermission()
+                        }) { Text("Not now", color = AliaColors.TextSecondary) }
+                    }
+                )
+            }
+
             if (!lastCrashMessage.isNullOrBlank()) {
                 AlertDialog(
                     onDismissRequest = {
@@ -412,7 +523,8 @@ private fun AssistantScreen(
     onRestartService: () -> Unit,
     onOpenDiagnostics: () -> Unit,
     onSelectClarification: (Int) -> Unit,
-    onCancelClarification: () -> Unit
+    onCancelClarification: () -> Unit,
+    onMusicControl: (String) -> Unit
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "mic_pulse")
     val pulseScale by infiniteTransition.animateFloat(
@@ -425,6 +537,7 @@ private fun AssistantScreen(
         label = "scale"
     )
 
+    val wakeLabel = serviceState.activeWakeLabel.ifBlank { "Hey Alia & Alia" }
     val phaseBadgeLabel = when {
         !hasMicPermission -> "Mic Permission Needed"
         serviceState.stoppedByNotificationSwipe -> "Paused"
@@ -433,7 +546,7 @@ private fun AssistantScreen(
         serviceState.phase == ListeningPhase.NEEDS_CLARIFICATION -> "Waiting for clarification"
         serviceState.phase == ListeningPhase.EXECUTING -> "Executing action"
         serviceState.phase == ListeningPhase.MIC_RECOVERING -> "Recovering microphone..."
-        serviceState.isServiceRunning -> "Ready · Say \\"Alia\\" or \\"Hey Alia\\""
+        serviceState.isServiceRunning -> "Ready · Say \\"\$wakeLabel\\""
         else -> "Standby"
     }
 
@@ -605,7 +718,7 @@ private fun AssistantScreen(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Column {
+                        Column(modifier = Modifier.weight(1f)) {
                             Text(
                                 text = opt.displayName,
                                 fontSize = 14.sp,
@@ -613,13 +726,21 @@ private fun AssistantScreen(
                                 color = AliaColors.TextPrimary
                             )
                             Text(
-                                text = if (opt.packageName != null) opt.phoneLabel else "\${opt.phoneLabel} · \${opt.maskedNumber}",
+                                text = when {
+                                    opt.trackUri != null -> opt.phoneLabel
+                                    opt.packageName != null -> opt.phoneLabel
+                                    else -> "\${opt.phoneLabel} · \${opt.maskedNumber}"
+                                },
                                 fontSize = 12.sp,
                                 color = AliaColors.TextSecondary
                             )
                         }
                         Text(
-                            text = if (opt.packageName != null) "Open" else "Call",
+                            text = when {
+                                opt.trackUri != null -> "Play"
+                                opt.packageName != null -> "Open"
+                                else -> "Call"
+                            },
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = AliaColors.VioletGlow
@@ -628,7 +749,11 @@ private fun AssistantScreen(
                 }
                 TextButton(onClick = onCancelClarification) {
                     Text(
-                        if (serviceState.clarificationOptions.any { !it.packageName.isNullOrBlank() }) "Cancel" else "Cancel Call",
+                        if (serviceState.clarificationOptions.any { !it.packageName.isNullOrBlank() || !it.trackUri.isNullOrBlank() }) {
+                            "Cancel"
+                        } else {
+                            "Cancel Call"
+                        },
                         color = AliaColors.TextSecondary
                     )
                 }
@@ -668,7 +793,7 @@ private fun AssistantScreen(
                 }
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = serviceState.lastHeardText.ifBlank { "Waiting for \\"Alia\\" or \\"Hey Alia\\"..." },
+                    text = serviceState.lastHeardText.ifBlank { "Waiting for \\"\$wakeLabel\\"..." },
                     fontSize = 17.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = AliaColors.TextPrimary
@@ -680,6 +805,61 @@ private fun AssistantScreen(
                         fontSize = 14.sp,
                         color = AliaColors.VioletGlow
                     )
+                }
+            }
+
+            if (serviceState.musicSnapshot.status != PlaybackStatus.IDLE) {
+                val snap = serviceState.musicSnapshot
+                Spacer(modifier = Modifier.height(10.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(AliaColors.SurfaceCard)
+                        .border(1.dp, AliaColors.VioletAccent.copy(alpha = 0.5f), RoundedCornerShape(16.dp))
+                        .padding(horizontal = 14.dp, vertical = 10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = snap.currentTitle.ifBlank { "Local Song" },
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AliaColors.TextPrimary,
+                                maxLines = 1
+                            )
+                            Text(
+                                text = "\${snap.currentArtist.ifBlank { "Phone Library" }} · \${if (snap.status == PlaybackStatus.PLAYING) "Playing" else "Paused"}",
+                                fontSize = 11.sp,
+                                color = AliaColors.TextSecondary,
+                                maxLines = 1
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            IconButton(onClick = { onMusicControl("previous") }) {
+                                Icon(Icons.Rounded.SkipPrevious, contentDescription = "Previous", tint = AliaColors.TextPrimary)
+                            }
+                            IconButton(onClick = {
+                                onMusicControl(if (snap.status == PlaybackStatus.PLAYING) "pause" else "resume")
+                            }) {
+                                Icon(
+                                    imageVector = if (snap.status == PlaybackStatus.PLAYING) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                                    contentDescription = if (snap.status == PlaybackStatus.PLAYING) "Pause" else "Resume",
+                                    tint = AliaColors.VioletGlow
+                                )
+                            }
+                            IconButton(onClick = { onMusicControl("next") }) {
+                                Icon(Icons.Rounded.SkipNext, contentDescription = "Next", tint = AliaColors.TextPrimary)
+                            }
+                            IconButton(onClick = { onMusicControl("stop") }) {
+                                Icon(Icons.Rounded.Stop, contentDescription = "Stop", tint = AliaColors.TextSecondary)
+                            }
+                        }
+                    }
                 }
             }
 
@@ -760,11 +940,18 @@ private fun FirstOpenMicPermissionDialog(onAllowClick: () -> Unit) {
 }
 
 @Composable
-private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
+private fun CommandsListScreen(
+    activeWakeLabel: String,
+    onRunTestPhrase: (String) -> Unit
+) {
     val commands = remember {
         listOf(
             "Alia, could you switch on my flashlight?" to "Also works with light on, torch on, or I need some light",
             "Lights off" to "Also works with light off, kill the light, or torch off",
+            "Play Kampala" to "Searches songs on your phone offline with built-in Pause / Next / Stop controls",
+            "Play Eddy Kenzo on Spotify" to "Hands off search to Spotify, YouTube Music, VLC, Boomplay, or Samsung Music",
+            "Pause music" to "Also works with resume, next song, previous song, and stop music",
+            "Increase brightness" to "Also works with dim screen, lower brightness, max brightness, or set brightness to 50%",
             "What time is it" to "Speaks local phone time offline",
             "What day is today" to "Speaks today's day and date offline",
             "How much battery do I have left?" to "Reads exact battery percentage & charging status",
@@ -796,7 +983,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             )
             Spacer(modifier = Modifier.height(4.dp))
             Text(
-                text = "Say \\"Alia\\" or \\"Hey Alia\\" and speak naturally—pre-roll audio captures immediate speech.",
+                text = "Say \\"\$activeWakeLabel\\" and speak naturally—pre-roll audio captures immediate speech.",
                 fontSize = 13.sp,
                 color = AliaColors.TextSecondary
             )
@@ -981,8 +1168,11 @@ import androidx.compose.ui.unit.sp
 import com.alia.assistant.service.AliaServiceState
 import com.alia.assistant.voice.AliaSettingsStore
 import com.alia.assistant.voice.AndroidOnDeviceSpeechEngine
+import com.alia.assistant.voice.CustomWakeWordEncoder
 import com.alia.assistant.voice.RecognitionEngineMode
+import com.alia.assistant.voice.TtsVoiceMode
 import com.alia.assistant.voice.WakeSensitivityPreset
+import com.alia.assistant.voice.WakeWordPreset
 import java.util.Locale
 
 @Composable
@@ -990,10 +1180,16 @@ fun DiagnosticsScreen(
     context: Context,
     serviceState: AliaServiceState.State,
     onSensitivityChanged: () -> Unit,
-    onResetCalibration: () -> Unit
+    onResetCalibration: () -> Unit,
+    onTestVoice: () -> Unit
 ) {
     var selectedPreset by remember { mutableStateOf(AliaSettingsStore.getSensitivityPreset(context)) }
     var customThreshold by remember { mutableStateOf(AliaSettingsStore.getCustomThreshold(context)) }
+    var selectedWakePreset by remember { mutableStateOf(AliaSettingsStore.getWakeWordPreset(context)) }
+    var customWakeInput by remember { mutableStateOf(AliaSettingsStore.getCustomWakePhrase(context)) }
+    var customWakeFeedback by remember { mutableStateOf<String?>(null) }
+    var selectedVoiceMode by remember { mutableStateOf(AliaSettingsStore.getTtsVoiceMode(context)) }
+    var selectedVoiceName by remember { mutableStateOf(AliaSettingsStore.getTtsVoiceName(context)) }
     var selectedEngine by remember { mutableStateOf(AliaSettingsStore.getEngineMode(context)) }
     var debugLoggingEnabled by remember { mutableStateOf(AliaSettingsStore.isTextDebugLoggingEnabled(context)) }
     var debugLogPreview by remember { mutableStateOf(AliaSettingsStore.readDebugLog(context)) }
@@ -1061,6 +1257,111 @@ fun DiagnosticsScreen(
                 Icon(Icons.Rounded.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(modifier = Modifier.width(6.dp))
                 Text("Reset Wake Counter")
+            }
+        }
+
+        // 1b. Wake Word Picker (Presets + Custom Phrase)
+        DiagnosticCard(title = "Wake Word (Offline)") {
+            Text(
+                text = "Active: \${serviceState.activeWakeLabel}. Non-default presets and custom phrases compile offline via Sherpa-ONNX.",
+                fontSize = 12.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            listOf(
+                WakeWordPreset.HEY_ALIA_BOTH,
+                WakeWordPreset.HEY_ALIA,
+                WakeWordPreset.HEY_NOVA,
+                WakeWordPreset.HEY_BUDDY,
+                WakeWordPreset.HEY_JARVIS
+            ).forEach { wp ->
+                val isSelected = selectedWakePreset == wp
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 2.dp)
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(if (isSelected) AliaColors.VioletAccent.copy(alpha = 0.22f) else AliaColors.ObsidianBg)
+                        .border(
+                            1.dp,
+                            if (isSelected) AliaColors.VioletGlow else AliaColors.BorderHairline,
+                            RoundedCornerShape(10.dp)
+                        )
+                        .clickable {
+                            selectedWakePreset = wp
+                            customWakeFeedback = null
+                            AliaSettingsStore.setWakeWordPreset(context, wp)
+                            onSensitivityChanged()
+                        }
+                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = wp.label,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = AliaColors.TextPrimary
+                    )
+                    if (isSelected) {
+                        Text("Active", fontSize = 11.sp, color = AliaColors.VioletGlow, fontWeight = FontWeight.Bold)
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedTextField(
+                value = customWakeInput,
+                onValueChange = {
+                    customWakeInput = it
+                    customWakeFeedback = null
+                },
+                label = { Text("Custom wake phrase (e.g., Hey Maya)", fontSize = 11.sp) },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Button(
+                onClick = {
+                    val normalized = CustomWakeWordEncoder.normalizePhrase(customWakeInput)
+                    val letters = normalized.count { it in 'A'..'Z' }
+                    val words = normalized.split(" ").filter { it.isNotBlank() }
+                    when {
+                        normalized.isEmpty() -> customWakeFeedback = "Enter English letters for your wake phrase."
+                        letters < 4 -> customWakeFeedback = "Use at least 4 letters so Alia doesn't wake accidentally."
+                        words.size > 4 -> customWakeFeedback = "Keep your wake phrase to 4 words or fewer."
+                        else -> {
+                            selectedWakePreset = WakeWordPreset.CUSTOM
+                            AliaSettingsStore.setCustomWakePhrase(context, customWakeInput.trim())
+                            customWakeFeedback = if (letters == 4) {
+                                "Applied! Short phrase—Balanced or Noisy Space sensitivity recommended."
+                            } else {
+                                "Applied offline. If the engine cannot encode a word, Alia safely reverts to Hey Alia."
+                            }
+                            onSensitivityChanged()
+                        }
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Text("Apply Wake Word")
+            }
+            if (!customWakeFeedback.isNullOrBlank()) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = customWakeFeedback ?: "",
+                    fontSize = 11.sp,
+                    color = AliaColors.VioletGlow
+                )
+            }
+            if (serviceState.wakeEngineStatus.contains("reverted", ignoreCase = true) ||
+                serviceState.wakeEngineStatus.contains("fallback", ignoreCase = true)
+            ) {
+                Spacer(modifier = Modifier.height(4.dp))
+                Text(
+                    text = serviceState.wakeEngineStatus,
+                    fontSize = 11.sp,
+                    color = Color(0xFFFBBF24)
+                )
             }
         }
 
@@ -1190,6 +1491,97 @@ fun DiagnosticsScreen(
                         Text("Active", fontSize = 11.sp, color = AliaColors.VioletGlow, fontWeight = FontWeight.Bold)
                     }
                 }
+            }
+        }
+
+        // 3b. Offline Assistant Voice Picker (Male / Female / System Default)
+        DiagnosticCard(title = "Assistant Voice (Offline TTS)") {
+            val matchingOfflineCount = serviceState.offlineVoices.count { it.genderHint == selectedVoiceMode }
+            Text(
+                text = "Only locally installed offline voices are shown—no internet speech packs used.",
+                fontSize = 12.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                listOf(TtsVoiceMode.DEFAULT, TtsVoiceMode.FEMALE, TtsVoiceMode.MALE).forEach { mode ->
+                    val isSelected = selectedVoiceMode == mode
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (isSelected) AliaColors.VioletAccent.copy(alpha = 0.25f) else AliaColors.ObsidianBg)
+                            .border(
+                                1.dp,
+                                if (isSelected) AliaColors.VioletGlow else AliaColors.BorderHairline,
+                                RoundedCornerShape(10.dp)
+                            )
+                            .clickable {
+                                selectedVoiceMode = mode
+                                selectedVoiceName = ""
+                                AliaSettingsStore.setTtsVoiceMode(context, mode)
+                                onSensitivityChanged()
+                            }
+                            .padding(vertical = 10.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (mode == TtsVoiceMode.DEFAULT) "Default" else mode.label,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = if (isSelected) AliaColors.VioletGlow else AliaColors.TextPrimary
+                        )
+                    }
+                }
+            }
+            if (selectedVoiceMode != TtsVoiceMode.DEFAULT && matchingOfflineCount == 0 && selectedVoiceName.isBlank()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "No dedicated offline \${selectedVoiceMode.label.lowercase(Locale.US)} voice pack detected on this phone—Alia applies a subtle offline pitch shift instead.",
+                    fontSize = 11.sp,
+                    color = Color(0xFFFBBF24)
+                )
+            }
+            if (serviceState.offlineVoices.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                serviceState.offlineVoices.take(6).forEach { opt ->
+                    val isChosen = selectedVoiceName == opt.name
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp)
+                            .clip(RoundedCornerShape(8.dp))
+                            .background(if (isChosen) AliaColors.VioletAccent.copy(alpha = 0.2f) else AliaColors.ObsidianBg)
+                            .border(
+                                1.dp,
+                                if (isChosen) AliaColors.VioletGlow else AliaColors.BorderHairline,
+                                RoundedCornerShape(8.dp)
+                            )
+                            .clickable {
+                                selectedVoiceName = opt.name
+                                AliaSettingsStore.setTtsVoiceName(context, opt.name)
+                                onSensitivityChanged()
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(text = opt.label, fontSize = 12.sp, color = AliaColors.TextPrimary)
+                        if (isChosen) {
+                            Text("Selected", fontSize = 10.sp, color = AliaColors.VioletGlow, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            Button(
+                onClick = onTestVoice,
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Text("Test Voice")
             }
         }
 
@@ -2118,6 +2510,153 @@ class LocalIntentMatcherTest {
 
         val s2 = LocalIntentMatcher.resolveClarificationReply("cancel please", options)
         assertTrue(s2 is LocalIntentMatcher.ClarificationSelection.Cancelled)
+    }
+
+    @Test
+    fun playMusicAndControlsWork() {
+        val song = LocalIntentMatcher.parseIntent("play Kampala")
+        assertTrue(song is ParsedIntent.PlayMusic)
+        assertEquals("Kampala", (song as ParsedIntent.PlayMusic).query)
+        assertEquals(null, song.targetApp)
+
+        val appSong = LocalIntentMatcher.parseIntent("play Eddy Kenzo on Spotify")
+        assertTrue(appSong is ParsedIntent.PlayMusic)
+        assertEquals("Eddy Kenzo", (appSong as ParsedIntent.PlayMusic).query)
+        assertEquals("spotify", appSong.targetApp)
+
+        assertEquals(ParsedIntent.MusicControl(MusicControlAction.PAUSE), LocalIntentMatcher.parseIntent("pause music"))
+        assertEquals(ParsedIntent.MusicControl(MusicControlAction.RESUME), LocalIntentMatcher.parseIntent("resume"))
+        assertEquals(ParsedIntent.MusicControl(MusicControlAction.NEXT), LocalIntentMatcher.parseIntent("next song"))
+        assertEquals(ParsedIntent.MusicControl(MusicControlAction.PREVIOUS), LocalIntentMatcher.parseIntent("previous song"))
+        assertEquals(ParsedIntent.MusicControl(MusicControlAction.STOP), LocalIntentMatcher.parseIntent("stop music"))
+    }
+
+    @Test
+    fun brightnessCommandsDoNotCollideWithLightsOrVolume() {
+        assertEquals(ParsedIntent.Brightness(BrightnessMode.UP), LocalIntentMatcher.parseIntent("brightness up"))
+        assertEquals(ParsedIntent.Brightness(BrightnessMode.DOWN), LocalIntentMatcher.parseIntent("dim screen"))
+        assertEquals(ParsedIntent.Brightness(BrightnessMode.MAX), LocalIntentMatcher.parseIntent("max brightness"))
+        assertEquals(ParsedIntent.Brightness(BrightnessMode.SET, 50), LocalIntentMatcher.parseIntent("set brightness to 50 percent"))
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/test/java/com/alia/assistant/voice/CustomWakeWordEncoderTest.kt',
+    name: 'CustomWakeWordEncoderTest.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary: 'JVM unit tests for offline SentencePiece/BPE custom wake phrase validation and Viterbi piece encoding.',
+    content: `package com.alia.assistant.voice
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class CustomWakeWordEncoderTest {
+
+    private val samplePieces = mapOf(
+        "▁HEY" to -1.2f,
+        "▁MA" to -2.0f,
+        "YA" to -1.8f,
+        "▁MAYA" to -0.9f,
+        "▁N" to -3.0f,
+        "O" to -3.0f,
+        "V" to -3.0f,
+        "A" to -3.0f,
+        "▁NO" to -1.5f,
+        "VA" to -1.4f
+    )
+
+    @Test
+    fun rejectsEmptyShortAndTooManyWords() {
+        assertTrue(CustomWakeWordEncoder.encode("", samplePieces) is WakeWordEncodeResult.Invalid)
+        assertTrue(CustomWakeWordEncoder.encode("Hi", samplePieces) is WakeWordEncodeResult.Invalid)
+        assertTrue(CustomWakeWordEncoder.encode("hey one two three four", samplePieces) is WakeWordEncodeResult.Invalid)
+    }
+
+    @Test
+    fun selectsHighestScoreViterbiPieces() {
+        val result = CustomWakeWordEncoder.encode("Hey Maya", samplePieces)
+        assertTrue(result is WakeWordEncodeResult.Success)
+        val ok = result as WakeWordEncodeResult.Success
+        assertEquals(listOf("▁HEY", "▁MAYA"), ok.tokens)
+        assertTrue(ok.keywordsLine.contains("@HEY_MAYA"))
+    }
+
+    @Test
+    fun rejectsUnencodableCharactersOrUnknownWord() {
+        val result = CustomWakeWordEncoder.encode("Hey Zebra", samplePieces)
+        assertTrue(result is WakeWordEncodeResult.Invalid)
+    }
+
+    @Test
+    fun emitsWarningForFourLetterPhrase() {
+        val result = CustomWakeWordEncoder.encode("Nova", samplePieces)
+        assertTrue(result is WakeWordEncodeResult.Success)
+        val ok = result as WakeWordEncodeResult.Success
+        assertEquals(listOf("▁NO", "VA"), ok.tokens)
+        assertTrue(!ok.warning.isNullOrBlank())
+    }
+}
+`,
+  },
+  {
+    path: 'app/src/test/java/com/alia/assistant/intent/LocalMusicResolverTest.kt',
+    name: 'LocalMusicResolverTest.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary: 'JVM unit tests for offline MediaStore song matching, artist queries, fuzzy typos, close-tie clarification, and no-match safety.',
+    content: `package com.alia.assistant.intent
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class LocalMusicResolverTest {
+
+    private val library = listOf(
+        MusicTrack(1L, "Kampala Rain", "Eddy Kenzo", "Roots", "content://media/external/audio/media/1", 210_000L),
+        MusicTrack(2L, "Morning Star", "Sheebah", "Queen", "content://media/external/audio/media/2", 198_000L),
+        MusicTrack(3L, "City Lights", "Azawi", "African Music", "content://media/external/audio/media/3", 205_000L),
+        MusicTrack(4L, "City Nights", "Azawi", "African Music", "content://media/external/audio/media/4", 202_000L),
+        MusicTrack(5L, "Sitya Loss", "Eddy Kenzo", "Sitya", "content://media/external/audio/media/5", 224_000L)
+    )
+
+    @Test
+    fun exactTitlePlaysDirectly() {
+        val res = LocalMusicResolver.resolve("Morning Star", library)
+        assertTrue(res is MusicResolution.DirectPlay)
+        val play = res as MusicResolution.DirectPlay
+        assertEquals("Morning Star", play.track.title)
+    }
+
+    @Test
+    fun fuzzyMisheardTitleStillMatches() {
+        val res = LocalMusicResolver.resolve("Kampalla Rain", library)
+        assertTrue(res is MusicResolution.DirectPlay || res is MusicResolution.NeedsClarification)
+    }
+
+    @Test
+    fun artistWithMultipleSongsReturnsClarification() {
+        val res = LocalMusicResolver.resolve("Eddy Kenzo", library)
+        assertTrue(res is MusicResolution.NeedsClarification)
+        val clar = res as MusicResolution.NeedsClarification
+        assertEquals(2, clar.candidates.size)
+    }
+
+    @Test
+    fun closeTieAsksUserInsteadOfGuessing() {
+        val res = LocalMusicResolver.resolve("City", library)
+        assertTrue(res is MusicResolution.NeedsClarification)
+        val clar = res as MusicResolution.NeedsClarification
+        assertEquals(2, clar.candidates.size)
+    }
+
+    @Test
+    fun unknownSongReturnsNoMatch() {
+        val res = LocalMusicResolver.resolve("Galactic Submarine", library)
+        assertTrue(res is MusicResolution.NoMatch)
     }
 }
 `,

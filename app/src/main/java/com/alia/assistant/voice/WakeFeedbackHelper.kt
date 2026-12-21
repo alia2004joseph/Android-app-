@@ -19,6 +19,13 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
 
+data class OfflineVoiceOption(
+    val name: String,
+    val label: String,
+    val genderHint: TtsVoiceMode,
+    val localeTag: String
+)
+
 class WakeFeedbackHelper(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -33,10 +40,95 @@ class WakeFeedbackHelper(private val context: Context) {
                     runCatching {
                         tts?.language = Locale.getDefault()
                         ttsReady = true
+                        applySavedVoice()
                     }
                 }
             }
         }
+    }
+
+    fun getOfflineVoiceOptions(): List<OfflineVoiceOption> {
+        val engine = tts ?: return emptyList()
+        if (!ttsReady) return emptyList()
+        val voices = runCatching { engine.voices.orEmpty() }.getOrDefault(emptyList())
+        val defaultLang = Locale.getDefault().language
+        return voices
+            .filter { !it.isNetworkConnectionRequired }
+            .filter { it.locale.language == defaultLang || it.locale.language == "en" }
+            .sortedWith(compareBy({ it.locale.toLanguageTag() }, { it.name }))
+            .take(12)
+            .map { voice ->
+                val hint = classifyGenderHint(voice.name)
+                val shortCode = voice.name.substringAfterLast("-").uppercase(Locale.US)
+                val genderLabel = when (hint) {
+                    TtsVoiceMode.FEMALE -> "Female"
+                    TtsVoiceMode.MALE -> "Male"
+                    TtsVoiceMode.DEFAULT -> "Local"
+                }
+                OfflineVoiceOption(
+                    name = voice.name,
+                    label = "$genderLabel · ${voice.locale.toLanguageTag()} ($shortCode)",
+                    genderHint = hint,
+                    localeTag = voice.locale.toLanguageTag()
+                )
+            }
+    }
+
+    fun hasOfflineVoiceForMode(mode: TtsVoiceMode): Boolean {
+        if (mode == TtsVoiceMode.DEFAULT) return true
+        return getOfflineVoiceOptions().any { it.genderHint == mode }
+    }
+
+    fun applySavedVoice() {
+        val engine = tts ?: return
+        if (!ttsReady) return
+        val mode = AliaSettingsStore.getTtsVoiceMode(context)
+        val savedName = AliaSettingsStore.getTtsVoiceName(context)
+        val offlineVoices = runCatching {
+            engine.voices.orEmpty().filter { !it.isNetworkConnectionRequired }
+        }.getOrDefault(emptyList())
+
+        val selected = when {
+            savedName.isNotEmpty() -> offlineVoices.firstOrNull { it.name == savedName }
+            mode == TtsVoiceMode.DEFAULT -> null
+            else -> offlineVoices.firstOrNull {
+                (it.locale.language == Locale.getDefault().language || it.locale.language == "en") &&
+                    classifyGenderHint(it.name) == mode
+            }
+        }
+
+        runCatching {
+            if (selected != null) {
+                engine.voice = selected
+                engine.setPitch(1.0f)
+            } else {
+                engine.language = Locale.getDefault()
+                when (mode) {
+                    TtsVoiceMode.MALE -> engine.setPitch(0.84f)
+                    TtsVoiceMode.FEMALE -> engine.setPitch(1.06f)
+                    TtsVoiceMode.DEFAULT -> engine.setPitch(1.0f)
+                }
+            }
+        }
+    }
+
+    private fun classifyGenderHint(voiceName: String): TtsVoiceMode {
+        val lower = voiceName.lowercase(Locale.US)
+        if (
+            lower.contains("female") || lower.contains("woman") ||
+            lower.contains("-f-") || lower.endsWith("-f") ||
+            listOf("sfg", "iog", "tpf", "sfb", "fis").any { lower.contains("-$it") || lower.contains("x-$it") }
+        ) {
+            return TtsVoiceMode.FEMALE
+        }
+        if (
+            lower.contains("male") || lower.contains("man") ||
+            lower.contains("-m-") || lower.endsWith("-m") ||
+            listOf("iol", "iom", "tpc", "gba", "rjs", "tpd").any { lower.contains("-$it") || lower.contains("x-$it") }
+        ) {
+            return TtsVoiceMode.MALE
+        }
+        return TtsVoiceMode.DEFAULT
     }
 
     fun playWakeChimeAndVibrate() {
@@ -48,9 +140,15 @@ class WakeFeedbackHelper(private val context: Context) {
 
     fun speakOffline(text: String) {
         if (!ttsReady || text.isBlank()) return
+        applySavedVoice()
         runCatching {
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "alia_reply")
         }
+    }
+
+    fun testCurrentVoice() {
+        val label = AliaSettingsStore.getActiveWakeDisplayLabel(context)
+        speakOffline("Hi, I am listening offline. Just say $label whenever you need help.")
     }
 
     fun stopSpeaking() {

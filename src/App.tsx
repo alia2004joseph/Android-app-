@@ -16,6 +16,7 @@ import {
   resolveClarificationText,
   resolveLocalApp,
   SIMULATED_INSTALLED_APPS,
+  SIMULATED_MUSIC_LIBRARY,
 } from './data/localIntentMatcher';
 import {
   AlarmRecord,
@@ -26,9 +27,12 @@ import {
   ContactAlias,
   InteractionEntry,
   ListeningPhase,
+  MusicPlaybackSnapshot,
   PermissionsState,
   RecognitionEngineMode,
+  TtsVoiceMode,
   WakeSensitivityPreset,
+  WakeWordPresetId,
 } from './types/alia';
 
 type WorkspaceSection = 'source' | 'permissions' | 'battery';
@@ -40,11 +44,24 @@ interface PersistedState {
   batteryChecklist: BatteryChecklistState;
   alarms: AlarmRecord[];
   flashlightOn: boolean;
+  brightnessPercent: number;
   sensitivityPreset: WakeSensitivityPreset;
+  wakeWordPreset: WakeWordPresetId;
+  customWakePhrase: string;
+  ttsVoiceMode: TtsVoiceMode;
   engineMode: RecognitionEngineMode;
   aliases: ContactAlias[];
   appAliases: AppAlias[];
 }
+
+const WAKE_PRESET_LABELS: Record<WakeWordPresetId, string> = {
+  hey_alia_both: 'Hey Alia & Alia',
+  hey_alia: 'Hey Alia',
+  hey_nova: 'Hey Nova',
+  hey_buddy: 'Hey Buddy',
+  hey_jarvis: 'Hey Jarvis',
+  custom: 'Custom phrase',
+};
 
 const DEFAULT_PERSISTED: PersistedState = {
   permissions: {
@@ -54,6 +71,8 @@ const DEFAULT_PERSISTED: PersistedState = {
     callPhone: false,
     scheduleExactAlarm: false,
     displayOverApps: true,
+    readAudio: false,
+    writeSettings: false,
   },
   batteryChecklist: {
     batteryOptimizationUnrestricted: false,
@@ -62,7 +81,11 @@ const DEFAULT_PERSISTED: PersistedState = {
   },
   alarms: [],
   flashlightOn: false,
+  brightnessPercent: 75,
   sensitivityPreset: 'balanced',
+  wakeWordPreset: 'hey_alia_both',
+  customWakePhrase: '',
+  ttsVoiceMode: 'default',
   engineMode: 'auto_offline',
   aliases: [],
   appAliases: [],
@@ -78,7 +101,14 @@ function loadPersistedState(): PersistedState {
       batteryChecklist: { ...DEFAULT_PERSISTED.batteryChecklist, ...parsed.batteryChecklist },
       alarms: Array.isArray(parsed.alarms) ? parsed.alarms : [],
       flashlightOn: Boolean(parsed.flashlightOn),
+      brightnessPercent:
+        typeof parsed.brightnessPercent === 'number'
+          ? Math.max(5, Math.min(100, parsed.brightnessPercent))
+          : 75,
       sensitivityPreset: parsed.sensitivityPreset ?? 'balanced',
+      wakeWordPreset: parsed.wakeWordPreset ?? 'hey_alia_both',
+      customWakePhrase: typeof parsed.customWakePhrase === 'string' ? parsed.customWakePhrase : '',
+      ttsVoiceMode: parsed.ttsVoiceMode ?? 'default',
       engineMode: parsed.engineMode ?? 'auto_offline',
       aliases: Array.isArray(parsed.aliases) ? parsed.aliases : [],
       appAliases: Array.isArray(parsed.appAliases) ? parsed.appAliases : [],
@@ -97,12 +127,28 @@ export default function App() {
   );
   const [alarms, setAlarms] = useState<AlarmRecord[]>(initial.alarms);
   const [flashlightOn, setFlashlightOn] = useState<boolean>(initial.flashlightOn);
+  const [brightnessPercent, setBrightnessPercent] = useState<number>(initial.brightnessPercent);
   const [sensitivityPreset, setSensitivityPreset] = useState<WakeSensitivityPreset>(
     initial.sensitivityPreset,
   );
+  const [wakeWordPreset, setWakeWordPreset] = useState<WakeWordPresetId>(initial.wakeWordPreset);
+  const [customWakePhrase, setCustomWakePhrase] = useState<string>(initial.customWakePhrase);
+  const [ttsVoiceMode, setTtsVoiceMode] = useState<TtsVoiceMode>(initial.ttsVoiceMode);
   const [engineMode, setEngineMode] = useState<RecognitionEngineMode>(initial.engineMode);
   const [aliases, setAliases] = useState<ContactAlias[]>(initial.aliases);
   const [appAliases, setAppAliases] = useState<AppAlias[]>(initial.appAliases);
+  const [musicSnapshot, setMusicSnapshot] = useState<MusicPlaybackSnapshot>({
+    status: 'idle',
+    currentTitle: '',
+    currentArtist: '',
+    currentIndex: 0,
+    queueSize: SIMULATED_MUSIC_LIBRARY.length,
+  });
+
+  const activeWakeLabel =
+    wakeWordPreset === 'custom' && customWakePhrase.trim()
+      ? customWakePhrase.trim()
+      : WAKE_PRESET_LABELS[wakeWordPreset] ?? 'Hey Alia & Alia';
 
   const [phase, setPhase] = useState<ListeningPhase>(
     initial.permissions.recordAudio ? 'wake_listening' : 'needs_mic_permission',
@@ -120,7 +166,7 @@ export default function App() {
   const [history, setHistory] = useState<InteractionEntry[]>([]);
 
   const [pendingPermissionPrompt, setPendingPermissionPrompt] = useState<
-    'contacts_call' | 'exact_alarm' | null
+    'contacts_call' | 'exact_alarm' | 'read_audio' | 'write_settings' | null
   >(null);
   const [pendingCommandTranscript, setPendingCommandTranscript] = useState<string | null>(null);
   const [activeAppPreview, setActiveAppPreview] = useState<{
@@ -146,7 +192,11 @@ export default function App() {
         batteryChecklist,
         alarms,
         flashlightOn,
+        brightnessPercent,
         sensitivityPreset,
+        wakeWordPreset,
+        customWakePhrase,
+        ttsVoiceMode,
         engineMode,
         aliases,
         appAliases,
@@ -160,7 +210,11 @@ export default function App() {
     batteryChecklist,
     alarms,
     flashlightOn,
+    brightnessPercent,
     sensitivityPreset,
+    wakeWordPreset,
+    customWakePhrase,
+    ttsVoiceMode,
     engineMode,
     aliases,
     appAliases,
@@ -293,8 +347,111 @@ export default function App() {
     );
   }, []);
 
+  const handleMusicControl = useCallback(
+    (command: 'pause' | 'resume' | 'next' | 'previous' | 'stop') => {
+      if (command === 'stop') {
+        setMusicSnapshot({
+          status: 'idle',
+          currentTitle: '',
+          currentArtist: '',
+          currentIndex: 0,
+          queueSize: SIMULATED_MUSIC_LIBRARY.length,
+        });
+        return 'Music stopped.';
+      }
+      if (command === 'pause') {
+        setMusicSnapshot((prev) =>
+          prev.status === 'idle' ? prev : { ...prev, status: 'paused' },
+        );
+        return musicSnapshot.status === 'idle' ? 'No music is playing right now.' : 'Music paused.';
+      }
+      if (command === 'resume') {
+        if (musicSnapshot.status === 'idle') {
+          const first = SIMULATED_MUSIC_LIBRARY[0];
+          setMusicSnapshot({
+            status: 'playing',
+            currentTitle: first.title,
+            currentArtist: first.artist,
+            currentIndex: 0,
+            queueSize: SIMULATED_MUSIC_LIBRARY.length,
+          });
+          return `Playing ${first.title} by ${first.artist}.`;
+        }
+        setMusicSnapshot((prev) => ({ ...prev, status: 'playing' }));
+        return `Resuming ${musicSnapshot.currentTitle}.`;
+      }
+      const delta = command === 'next' ? 1 : -1;
+      const nextIdx =
+        (musicSnapshot.currentIndex + delta + SIMULATED_MUSIC_LIBRARY.length) %
+        SIMULATED_MUSIC_LIBRARY.length;
+      const track = SIMULATED_MUSIC_LIBRARY[nextIdx];
+      setMusicSnapshot({
+        status: 'playing',
+        currentTitle: track.title,
+        currentArtist: track.artist,
+        currentIndex: nextIdx,
+        queueSize: SIMULATED_MUSIC_LIBRARY.length,
+      });
+      return `Playing ${track.title} by ${track.artist}.`;
+    },
+    [musicSnapshot],
+  );
+
+  const handleTestVoice = useCallback(() => {
+    try {
+      if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+        setLastResponse('Voice preview ready (Web Speech API unavailable in this browser).');
+        return;
+      }
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(
+        `Hi, I am listening offline. Just say ${activeWakeLabel} whenever you need help.`,
+      );
+      const voices = window.speechSynthesis.getVoices().filter((v) => v.lang.startsWith('en'));
+      const wantsMale = ttsVoiceMode === 'male';
+      const wantsFemale = ttsVoiceMode === 'female';
+      const match = voices.find((v) => {
+        const lower = v.name.toLowerCase();
+        if (wantsMale) return /male|david|daniel|mark|george|alex/.test(lower) && !/female/.test(lower);
+        if (wantsFemale) return /female|samantha|victoria|zira|karen|moira|aria|jenny/.test(lower);
+        return false;
+      });
+      if (match) {
+        utter.voice = match;
+        utter.pitch = 1.0;
+      } else if (wantsMale) {
+        utter.pitch = 0.84;
+      } else if (wantsFemale) {
+        utter.pitch = 1.08;
+      }
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // Ignore speech preview failure
+    }
+  }, [activeWakeLabel, ttsVoiceMode]);
+
   const handleSelectClarification = useCallback(
     (opt: ClarificationOption) => {
+      if (opt.trackUri) {
+        const idx = SIMULATED_MUSIC_LIBRARY.findIndex((t) => t.uri === opt.trackUri);
+        const track = idx >= 0 ? SIMULATED_MUSIC_LIBRARY[idx] : SIMULATED_MUSIC_LIBRARY[0];
+        setMusicSnapshot({
+          status: 'playing',
+          currentTitle: opt.displayName,
+          currentArtist: track.artist,
+          currentIndex: idx >= 0 ? idx : 0,
+          queueSize: SIMULATED_MUSIC_LIBRARY.length,
+        });
+        const msg = `Playing ${opt.displayName}`;
+        setClarificationPrompt('');
+        setClarificationOptions([]);
+        setSelectedIntentLabel('music_clarified');
+        setLastHeard(`Selected ${opt.displayName}`);
+        setLastResponse(msg);
+        setPhase(notificationPresent ? 'wake_listening' : 'paused');
+        appendLog(opt.displayName, msg, 'play_music', 'music_clarified');
+        return;
+      }
       if (opt.packageName) {
         const msg = `Opening ${opt.displayName}`;
         setClarificationPrompt('');
@@ -321,11 +478,13 @@ export default function App() {
   );
 
   const handleCancelClarification = useCallback(() => {
-    const isApp = clarificationOptions.some((o) => Boolean(o.packageName));
+    const isAppOrMusic = clarificationOptions.some(
+      (o) => Boolean(o.packageName) || Boolean(o.trackUri),
+    );
     setClarificationPrompt('');
     setClarificationOptions([]);
-    setSelectedIntentLabel(isApp ? 'app_cancelled' : 'call_cancelled');
-    setLastResponse(isApp ? 'Cancelled.' : 'Call cancelled.');
+    setSelectedIntentLabel(isAppOrMusic ? 'cancelled' : 'call_cancelled');
+    setLastResponse(isAppOrMusic ? 'Cancelled.' : 'Call cancelled.');
     setPhase(notificationPresent ? 'wake_listening' : 'paused');
   }, [clarificationOptions, notificationPresent]);
 
@@ -358,6 +517,103 @@ export default function App() {
       setSelectedIntentLabel(intent.intentLabel);
 
       switch (intent.kind) {
+        case 'brightness': {
+          if (!currentPermissions.writeSettings) {
+            setPendingCommandTranscript(phrase);
+            setPendingPermissionPrompt('write_settings');
+            setLastResponse('Requesting WRITE_SETTINGS just-in-time for screen brightness.');
+            appendLog(
+              phrase,
+              'Prompted WRITE_SETTINGS just-in-time',
+              'permission_required',
+              intent.intentLabel,
+            );
+            return;
+          }
+          const nextPct =
+            intent.mode === 'max'
+              ? 100
+              : intent.mode === 'min'
+                ? 5
+                : intent.mode === 'set'
+                  ? intent.percent ?? 50
+                  : intent.mode === 'up'
+                    ? Math.min(100, brightnessPercent + 20)
+                    : Math.max(5, brightnessPercent - 20);
+          setBrightnessPercent(nextPct);
+          const msg = `Brightness set to ${nextPct}%`;
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'brightness', intent.intentLabel);
+          break;
+        }
+
+        case 'music_control': {
+          const msg = handleMusicControl(intent.action);
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'music_control', intent.intentLabel);
+          break;
+        }
+
+        case 'play_music': {
+          if (intent.targetApp) {
+            const msg = `Searching "${intent.query}" in ${intent.targetApp}`;
+            setLastResponse(msg);
+            setActiveAppPreview({
+              name: `${intent.targetApp} Search`,
+              packageName: 'android.media.action.MEDIA_PLAY_FROM_SEARCH',
+            });
+            setPhase(notificationPresent ? 'wake_listening' : 'paused');
+            appendLog(phrase, msg, 'play_music', intent.intentLabel);
+            break;
+          }
+          if (!currentPermissions.readAudio) {
+            setPendingCommandTranscript(phrase);
+            setPendingPermissionPrompt('read_audio');
+            setLastResponse(
+              `Requesting READ_MEDIA_AUDIO just-in-time to search "${intent.query}" offline.`,
+            );
+            appendLog(
+              phrase,
+              'Prompted READ_MEDIA_AUDIO just-in-time',
+              'permission_required',
+              intent.intentLabel,
+            );
+            return;
+          }
+          if (intent.resolution.kind === 'direct') {
+            const { track, startIndex, queue } = intent.resolution;
+            setMusicSnapshot({
+              status: 'playing',
+              currentTitle: track.title,
+              currentArtist: track.artist,
+              currentIndex: startIndex,
+              queueSize: queue.length,
+            });
+            const msg = `Playing ${track.title} by ${track.artist}`;
+            setLastResponse(msg);
+            setPhase(notificationPresent ? 'wake_listening' : 'paused');
+            appendLog(phrase, msg, 'play_music', intent.intentLabel);
+          } else if (intent.resolution.kind === 'clarify') {
+            setClarificationPrompt(intent.resolution.prompt);
+            setClarificationOptions(intent.resolution.options);
+            setLastResponse(intent.resolution.prompt);
+            setPhase('needs_clarification');
+            appendLog(phrase, intent.resolution.prompt, 'music_clarification', intent.intentLabel);
+          } else {
+            const msg = `Not found locally — handing "${intent.query}" to music app search.`;
+            setLastResponse(msg);
+            setActiveAppPreview({
+              name: 'Music App Search',
+              packageName: 'android.media.action.MEDIA_PLAY_FROM_SEARCH',
+            });
+            setPhase(notificationPresent ? 'wake_listening' : 'paused');
+            appendLog(phrase, msg, 'play_music', 'play_music_fallback');
+          }
+          break;
+        }
+
         case 'flashlight': {
           const nextState = intent.enabled === 'toggle' ? !flashlightOn : intent.enabled;
           setFlashlightOn(nextState);
@@ -568,9 +824,11 @@ export default function App() {
     [
       aliases,
       appAliases,
+      brightnessPercent,
       clarificationOptions,
       flashlightOn,
       handleCancelClarification,
+      handleMusicControl,
       handleSaveAlias,
       handleSaveAppAlias,
       handleSelectClarification,
@@ -614,6 +872,24 @@ export default function App() {
       if (queuedPhrase) {
         executeMatchedCommand(queuedPhrase, updated);
       }
+    } else if (promptType === 'read_audio') {
+      const updated: PermissionsState = {
+        ...permissions,
+        readAudio: true,
+      };
+      setPermissions(updated);
+      if (queuedPhrase) {
+        executeMatchedCommand(queuedPhrase, updated);
+      }
+    } else if (promptType === 'write_settings') {
+      const updated: PermissionsState = {
+        ...permissions,
+        writeSettings: true,
+      };
+      setPermissions(updated);
+      if (queuedPhrase) {
+        executeMatchedCommand(queuedPhrase, updated);
+      }
     }
   };
 
@@ -644,10 +920,21 @@ export default function App() {
     setBatteryChecklist(DEFAULT_PERSISTED.batteryChecklist);
     setAlarms([]);
     setFlashlightOn(false);
+    setBrightnessPercent(75);
     setSensitivityPreset('balanced');
+    setWakeWordPreset('hey_alia_both');
+    setCustomWakePhrase('');
+    setTtsVoiceMode('default');
     setEngineMode('auto_offline');
     setAliases([]);
     setAppAliases([]);
+    setMusicSnapshot({
+      status: 'idle',
+      currentTitle: '',
+      currentArtist: '',
+      currentIndex: 0,
+      queueSize: SIMULATED_MUSIC_LIBRARY.length,
+    });
     setNotificationPresent(false);
     setPhase('needs_mic_permission');
     setScreenLocked(false);
@@ -785,11 +1072,17 @@ export default function App() {
               notificationPresent={notificationPresent}
               screenLocked={screenLocked}
               flashlightOn={flashlightOn}
+              brightnessPercent={brightnessPercent}
               alarms={alarms}
               lastHeard={lastHeard}
               lastResponse={lastResponse}
               selectedIntentLabel={selectedIntentLabel}
               sensitivityPreset={sensitivityPreset}
+              wakeWordPreset={wakeWordPreset}
+              customWakePhrase={customWakePhrase}
+              activeWakeLabel={activeWakeLabel}
+              ttsVoiceMode={ttsVoiceMode}
+              musicSnapshot={musicSnapshot}
               engineMode={engineMode}
               aliases={aliases}
               appAliases={appAliases}
@@ -809,6 +1102,17 @@ export default function App() {
               onSelectClarification={handleSelectClarification}
               onCancelClarification={handleCancelClarification}
               onChangeSensitivity={setSensitivityPreset}
+              onChangeWakePreset={setWakeWordPreset}
+              onApplyCustomWakePhrase={(phrase) => {
+                setCustomWakePhrase(phrase);
+                setWakeWordPreset('custom');
+              }}
+              onChangeTtsVoiceMode={setTtsVoiceMode}
+              onTestVoice={handleTestVoice}
+              onMusicControl={(cmd) => {
+                const msg = handleMusicControl(cmd);
+                setLastResponse(msg);
+              }}
               onChangeEngineMode={setEngineMode}
               onSaveAlias={handleSaveAlias}
               onRemoveAlias={handleRemoveAlias}

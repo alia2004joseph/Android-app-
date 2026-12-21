@@ -11,10 +11,13 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.getFeatureConfig
 import com.k2fsa.sherpa.onnx.getKeywordsFile
 import com.k2fsa.sherpa.onnx.getKwsModelConfig
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -64,6 +67,7 @@ class WakeWordEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keywordSpotter: KeywordSpotter? = null
     private var loadedThreshold: Float = -1f
+    private var loadedWakeKey: String = ""
     private var listenJob: Job? = null
     private val isRunning = AtomicBoolean(false)
     private val commandPending = AtomicBoolean(false)
@@ -545,25 +549,50 @@ class WakeWordEngine(
     }
 
     private fun ensureSpotterInitialized(threshold: Float): KeywordSpotter? {
-        if (keywordSpotter != null && kotlin.math.abs(loadedThreshold - threshold) < 0.001f) {
+        val preset = AliaSettingsStore.getWakeWordPreset(context)
+        val customPhrase = AliaSettingsStore.getCustomWakePhrase(context)
+        val wakeKey = "${preset.id}|$customPhrase"
+        if (keywordSpotter != null && kotlin.math.abs(loadedThreshold - threshold) < 0.001f && loadedWakeKey == wakeKey) {
             return keywordSpotter
         }
         runCatching { keywordSpotter?.release() }
         keywordSpotter = null
 
+        val tryCustomOrPreset = preset != WakeWordPreset.HEY_ALIA_BOTH
+        if (tryCustomOrPreset) {
+            val loaded = runCatching {
+                loadSpotterFromFilesDir(preset, customPhrase, threshold)
+            }.getOrElse { err ->
+                Log.w(TAG, "Custom/preset wake word failed (${err.message}), rolling back to Hey Alia & Alia")
+                onStatusChanged("Wake word rolled back to Hey Alia & Alia (${err.message ?: "unsupported"})")
+                null
+            }
+            if (loaded != null) {
+                keywordSpotter = loaded
+                loadedThreshold = threshold
+                loadedWakeKey = wakeKey
+                return loaded
+            }
+            // Safe rollback to default bundled wake word
+            AliaSettingsStore.setWakeWordPreset(context, WakeWordPreset.HEY_ALIA_BOTH)
+        }
+
         return runCatching {
-            val modelConfig = getKwsModelConfig(type = 1)
+            val assetDir = KWS_ASSET_DIR
+            val modelConfig = buildAssetModelConfig(assetDir)
+                ?: getKwsModelConfig(type = 1)
                 ?: error("Sherpa KWS model config unavailable")
             val config = KeywordSpotterConfig(
                 featConfig = getFeatureConfig(sampleRate = 16000, featureDim = 80),
                 modelConfig = modelConfig,
-                keywordsFile = getKeywordsFile(type = 1),
+                keywordsFile = "$assetDir/keywords.txt",
                 keywordsScore = 2.0f,
                 keywordsThreshold = threshold
             )
             KeywordSpotter(assetManager = context.assets, config = config).also {
                 keywordSpotter = it
                 loadedThreshold = threshold
+                loadedWakeKey = "${WakeWordPreset.HEY_ALIA_BOTH.id}|"
             }
         }.getOrElse { error ->
             Log.w(
@@ -575,7 +604,115 @@ class WakeWordEngine(
         }
     }
 
+    private fun buildAssetModelConfig(assetDir: String): OnlineModelConfig? {
+        val entries = runCatching { context.assets.list(assetDir)?.toList().orEmpty() }.getOrDefault(emptyList())
+        if (entries.isEmpty()) return null
+        val encoder = entries.firstOrNull { it.startsWith("encoder") && it.endsWith(".int8.onnx") }
+            ?: entries.firstOrNull { it.startsWith("encoder") && it.endsWith(".onnx") }
+            ?: return null
+        val decoder = entries.firstOrNull { it.startsWith("decoder") && it.endsWith(".int8.onnx") }
+            ?: entries.firstOrNull { it.startsWith("decoder") && it.endsWith(".onnx") }
+            ?: return null
+        val joiner = entries.firstOrNull { it.startsWith("joiner") && it.endsWith(".int8.onnx") }
+            ?: entries.firstOrNull { it.startsWith("joiner") && it.endsWith(".onnx") }
+            ?: return null
+        if ("tokens.txt" !in entries) return null
+        return OnlineModelConfig(
+            transducer = OnlineTransducerModelConfig(
+                encoder = "$assetDir/$encoder",
+                decoder = "$assetDir/$decoder",
+                joiner = "$assetDir/$joiner"
+            ),
+            tokens = "$assetDir/tokens.txt",
+            modelType = "zipformer",
+            numThreads = 2,
+            debug = false,
+            provider = "cpu"
+        )
+    }
+
+    private fun loadSpotterFromFilesDir(
+        preset: WakeWordPreset,
+        customPhrase: String,
+        threshold: Float
+    ): KeywordSpotter {
+        val targetDir = File(context.filesDir, "kws_model")
+        val assetDir = KWS_ASSET_DIR
+        val assetList = context.assets.list(assetDir)?.toList().orEmpty()
+        require(assetList.isNotEmpty()) { "Offline wake model assets missing" }
+
+        val encoderName = assetList.firstOrNull { it.startsWith("encoder") && it.endsWith(".int8.onnx") }
+            ?: assetList.firstOrNull { it.startsWith("encoder") && it.endsWith(".onnx") }
+            ?: error("Missing encoder model")
+        val decoderName = assetList.firstOrNull { it.startsWith("decoder") && it.endsWith(".int8.onnx") }
+            ?: assetList.firstOrNull { it.startsWith("decoder") && it.endsWith(".onnx") }
+            ?: error("Missing decoder model")
+        val joinerName = assetList.firstOrNull { it.startsWith("joiner") && it.endsWith(".int8.onnx") }
+            ?: assetList.firstOrNull { it.startsWith("joiner") && it.endsWith(".onnx") }
+            ?: error("Missing joiner model")
+
+        val filesToCopy = buildList {
+            add(encoderName)
+            add(decoderName)
+            add(joinerName)
+            add("tokens.txt")
+            if ("bpe_pieces.txt" in assetList) add("bpe_pieces.txt")
+            preset.assetKeywordsFile?.let { if (it in assetList) add(it) }
+        }
+        targetDir.mkdirs()
+        for (name in filesToCopy) {
+            val dest = File(targetDir, name)
+            if (!dest.exists() || dest.length() == 0L) {
+                context.assets.open("$assetDir/$name").use { input ->
+                    dest.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+
+        val keywordsPath = if (preset == WakeWordPreset.CUSTOM) {
+            val piecesFile = File(targetDir, "bpe_pieces.txt")
+            require(piecesFile.exists()) { "Custom wake vocabulary unavailable" }
+            val pieces = CustomWakeWordEncoder.parsePieceScores(piecesFile.readText())
+            val tokens = File(targetDir, "tokens.txt").readLines()
+                .mapNotNull { it.trim().split(Regex("\\s+")).firstOrNull() }
+                .filter { it.isNotEmpty() && it !in setOf("<blk>", "<sos/eos>", "<unk>") }
+                .toSet()
+            when (val encoded = CustomWakeWordEncoder.encode(customPhrase, pieces, tokens)) {
+                is WakeWordEncodeResult.Success -> {
+                    val out = File(targetDir, "keywords_active.txt")
+                    out.writeText(encoded.keywordsLine + "\n")
+                    out.absolutePath
+                }
+                is WakeWordEncodeResult.Invalid -> error(encoded.reason)
+            }
+        } else {
+            val assetKw = preset.assetKeywordsFile ?: "keywords.txt"
+            File(targetDir, assetKw).absolutePath
+        }
+
+        val config = KeywordSpotterConfig(
+            featConfig = getFeatureConfig(sampleRate = 16000, featureDim = 80),
+            modelConfig = OnlineModelConfig(
+                transducer = OnlineTransducerModelConfig(
+                    encoder = File(targetDir, encoderName).absolutePath,
+                    decoder = File(targetDir, decoderName).absolutePath,
+                    joiner = File(targetDir, joinerName).absolutePath
+                ),
+                tokens = File(targetDir, "tokens.txt").absolutePath,
+                modelType = "zipformer",
+                numThreads = 2,
+                debug = false,
+                provider = "cpu"
+            ),
+            keywordsFile = keywordsPath,
+            keywordsScore = 2.0f,
+            keywordsThreshold = threshold
+        )
+        return KeywordSpotter(assetManager = null, config = config)
+    }
+
     companion object {
         private const val TAG = "WakeWordEngine"
+        const val KWS_ASSET_DIR = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
     }
 }

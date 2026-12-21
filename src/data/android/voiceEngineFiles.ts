@@ -78,10 +78,46 @@ data class AppAlias(
     val packageName: String = ""
 )
 
+enum class WakeWordPreset(
+    val id: String,
+    val label: String,
+    val assetKeywordsFile: String?
+) {
+    HEY_ALIA_BOTH("hey_alia_both", "Hey Alia & Alia", "keywords.txt"),
+    HEY_ALIA("hey_alia", "Hey Alia", "keywords_hey_alia.txt"),
+    HEY_NOVA("hey_nova", "Hey Nova", "keywords_hey_nova.txt"),
+    HEY_BUDDY("hey_buddy", "Hey Buddy", "keywords_hey_buddy.txt"),
+    HEY_JARVIS("hey_jarvis", "Hey Jarvis", "keywords_hey_jarvis.txt"),
+    CUSTOM("custom", "Custom phrase", null);
+
+    companion object {
+        fun fromId(id: String?): WakeWordPreset =
+            entries.firstOrNull { it.id == id } ?: HEY_ALIA_BOTH
+    }
+}
+
+enum class TtsVoiceMode(
+    val id: String,
+    val label: String
+) {
+    DEFAULT("default", "System Default"),
+    FEMALE("female", "Female"),
+    MALE("male", "Male");
+
+    companion object {
+        fun fromId(id: String?): TtsVoiceMode =
+            entries.firstOrNull { it.id == id } ?: DEFAULT
+    }
+}
+
 object AliaSettingsStore {
     private const val PREFS_NAME = "alia_voice_prefs"
     private const val KEY_SENSITIVITY_PRESET = "wake_sensitivity_preset"
     private const val KEY_CUSTOM_THRESHOLD = "wake_custom_threshold"
+    private const val KEY_WAKE_PRESET = "wake_word_preset"
+    private const val KEY_CUSTOM_WAKE_PHRASE = "wake_word_custom_phrase"
+    private const val KEY_TTS_VOICE_MODE = "tts_voice_mode"
+    private const val KEY_TTS_VOICE_NAME = "tts_voice_name"
     private const val KEY_ENGINE_MODE = "recognition_engine_mode"
     private const val KEY_TEXT_DEBUG_LOG = "text_debug_logging_enabled"
     private const val KEY_CONTACT_ALIASES = "contact_aliases_json"
@@ -117,6 +153,49 @@ object AliaSettingsStore {
         } else {
             preset.threshold
         }
+    }
+
+    fun getWakeWordPreset(context: Context): WakeWordPreset =
+        WakeWordPreset.fromId(prefs(context).getString(KEY_WAKE_PRESET, WakeWordPreset.HEY_ALIA_BOTH.id))
+
+    fun setWakeWordPreset(context: Context, preset: WakeWordPreset) {
+        prefs(context).edit().putString(KEY_WAKE_PRESET, preset.id).apply()
+    }
+
+    fun getCustomWakePhrase(context: Context): String =
+        prefs(context).getString(KEY_CUSTOM_WAKE_PHRASE, "").orEmpty().trim()
+
+    fun setCustomWakePhrase(context: Context, phrase: String) {
+        prefs(context).edit()
+            .putString(KEY_WAKE_PRESET, WakeWordPreset.CUSTOM.id)
+            .putString(KEY_CUSTOM_WAKE_PHRASE, phrase.trim())
+            .apply()
+    }
+
+    fun getActiveWakeDisplayLabel(context: Context): String {
+        val preset = getWakeWordPreset(context)
+        return if (preset == WakeWordPreset.CUSTOM) {
+            getCustomWakePhrase(context).ifBlank { WakeWordPreset.HEY_ALIA_BOTH.label }
+        } else {
+            preset.label
+        }
+    }
+
+    fun getTtsVoiceMode(context: Context): TtsVoiceMode =
+        TtsVoiceMode.fromId(prefs(context).getString(KEY_TTS_VOICE_MODE, TtsVoiceMode.DEFAULT.id))
+
+    fun setTtsVoiceMode(context: Context, mode: TtsVoiceMode) {
+        prefs(context).edit()
+            .putString(KEY_TTS_VOICE_MODE, mode.id)
+            .putString(KEY_TTS_VOICE_NAME, "")
+            .apply()
+    }
+
+    fun getTtsVoiceName(context: Context): String =
+        prefs(context).getString(KEY_TTS_VOICE_NAME, "").orEmpty().trim()
+
+    fun setTtsVoiceName(context: Context, voiceName: String) {
+        prefs(context).edit().putString(KEY_TTS_VOICE_NAME, voiceName.trim()).apply()
     }
 
     fun getEngineMode(context: Context): RecognitionEngineMode =
@@ -404,12 +483,152 @@ object OfflineModelCatalog {
 `,
   },
   {
+    path: 'app/src/main/java/com/alia/assistant/voice/CustomWakeWordEncoder.kt',
+    name: 'CustomWakeWordEncoder.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'Pure-Kotlin offline SentencePiece/BPE Viterbi encoder that converts custom wake phrases into Sherpa-ONNX keywords.txt lines using bpe_pieces.txt.',
+    content: `package com.alia.assistant.voice
+
+import java.util.Locale
+
+sealed class WakeWordEncodeResult {
+    data class Success(
+        val normalizedPhrase: String,
+        val tokens: List<String>,
+        val keywordsLine: String,
+        val warning: String? = null
+    ) : WakeWordEncodeResult()
+
+    data class Invalid(val reason: String) : WakeWordEncodeResult()
+}
+
+/**
+ * Pure Kotlin/JVM offline SentencePiece unigram tokenizer reading the plain-text
+ * \`bpe_pieces.txt\` (\`<piece>\\t<score>\`) exported during CI builds.
+ */
+object CustomWakeWordEncoder {
+    private const val SPACE_SYMBOL = '▁'
+    private const val MIN_LETTERS = 4
+    private const val MAX_WORDS = 4
+
+    fun normalizePhrase(raw: String): String =
+        raw.uppercase(Locale.US)
+            .replace(Regex("[^A-Z\\\\s]"), " ")
+            .replace(Regex("\\\\s+"), " ")
+            .trim()
+
+    fun parsePieceScores(rawText: String): Map<String, Float> {
+        val map = LinkedHashMap<String, Float>()
+        rawText.lineSequence().forEach { line ->
+            val trimmed = line.trimEnd('\\r', '\\n')
+            if (trimmed.isBlank()) return@forEach
+            val tabIdx = trimmed.indexOf('\\t')
+            if (tabIdx <= 0) return@forEach
+            val piece = trimmed.substring(0, tabIdx)
+            val score = trimmed.substring(tabIdx + 1).toFloatOrNull() ?: return@forEach
+            map[piece] = score
+        }
+        return map
+    }
+
+    fun encode(
+        rawPhrase: String,
+        pieceScores: Map<String, Float>,
+        validTokens: Set<String> = pieceScores.keys
+    ): WakeWordEncodeResult {
+        val normalized = normalizePhrase(rawPhrase)
+        val letterCount = normalized.count { it in 'A'..'Z' }
+        val words = normalized.split(" ").filter { it.isNotBlank() }
+
+        if (normalized.isEmpty()) {
+            return WakeWordEncodeResult.Invalid("Enter a wake phrase using English letters.")
+        }
+        if (letterCount < MIN_LETTERS) {
+            return WakeWordEncodeResult.Invalid("Use at least 4 letters so Alia doesn't trigger accidentally.")
+        }
+        if (words.size > MAX_WORDS) {
+            return WakeWordEncodeResult.Invalid("Keep your wake phrase to 4 words or fewer.")
+        }
+        if (pieceScores.isEmpty()) {
+            return WakeWordEncodeResult.Invalid("Offline wake vocabulary table is missing on this build.")
+        }
+
+        val tokens = mutableListOf<String>()
+        for (word in words) {
+            val encodedWord = encodePieceSequence("\$SPACE_SYMBOL\$word", pieceScores, validTokens)
+                ?: return WakeWordEncodeResult.Invalid(
+                    "Could not encode \\"\$word\\" with the offline wake model. Try simpler English spelling."
+                )
+            tokens.addAll(encodedWord)
+        }
+
+        val tag = "@" + words.joinToString("_")
+        val scoreWeight = if (words.size == 1) "1.7" else "2.0"
+        val warning = if (letterCount <= 4) {
+            "Short wake phrase—use Balanced or Noisy Space sensitivity to reduce false triggers."
+        } else null
+
+        return WakeWordEncodeResult.Success(
+            normalizedPhrase = normalized,
+            tokens = tokens,
+            keywordsLine = "\${tokens.joinToString(" ")} :\$scoreWeight \$tag",
+            warning = warning
+        )
+    }
+
+    private fun encodePieceSequence(
+        text: String,
+        pieceScores: Map<String, Float>,
+        validTokens: Set<String>
+    ): List<String>? {
+        val n = text.length
+        if (n == 0) return emptyList()
+
+        val bestScore = FloatArray(n + 1) { Float.NEGATIVE_INFINITY }
+        val prevIndex = IntArray(n + 1) { -1 }
+        val chosenPiece = arrayOfNulls<String>(n + 1)
+        bestScore[0] = 0f
+
+        for (i in 0 until n) {
+            if (bestScore[i].isInfinite() && bestScore[i] < 0f) continue
+            val maxLen = minOf(16, n - i)
+            for (len in 1..maxLen) {
+                val sub = text.substring(i, i + len)
+                val pieceScore = pieceScores[sub] ?: continue
+                if (sub !in validTokens) continue
+                val candidate = bestScore[i] + pieceScore
+                if (candidate > bestScore[i + len]) {
+                    bestScore[i + len] = candidate
+                    prevIndex[i + len] = i
+                    chosenPiece[i + len] = sub
+                }
+            }
+        }
+
+        if (prevIndex[n] == -1) return null
+
+        val result = mutableListOf<String>()
+        var cursor = n
+        while (cursor > 0) {
+            val piece = chosenPiece[cursor] ?: return null
+            result.add(piece)
+            cursor = prevIndex[cursor]
+        }
+        result.reverse()
+        return result
+    }
+}
+`,
+  },
+  {
     path: 'app/src/main/java/com/alia/assistant/voice/WakeWordEngine.kt',
     name: 'WakeWordEngine.kt',
     category: 'kotlin',
     language: 'kotlin',
     summary:
-      'Sherpa-ONNX wake spotter with single open AudioRecord, 1.5s pre-roll replay, AGC + gain normalization, live telemetry, and mic error self-healing.',
+      'Sherpa-ONNX wake spotter with single open AudioRecord, 1.5s pre-roll replay, preset/custom keyword loading with safe rollback, AGC + gain normalization, live telemetry, and mic error self-healing.',
     content: `package com.alia.assistant.voice
 
 import android.Manifest
@@ -423,10 +642,13 @@ import android.util.Log
 import androidx.core.content.ContextCompat
 import com.k2fsa.sherpa.onnx.KeywordSpotter
 import com.k2fsa.sherpa.onnx.KeywordSpotterConfig
+import com.k2fsa.sherpa.onnx.OnlineModelConfig
 import com.k2fsa.sherpa.onnx.OnlineStream
+import com.k2fsa.sherpa.onnx.OnlineTransducerModelConfig
 import com.k2fsa.sherpa.onnx.getFeatureConfig
 import com.k2fsa.sherpa.onnx.getKeywordsFile
 import com.k2fsa.sherpa.onnx.getKwsModelConfig
+import java.io.File
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -476,6 +698,7 @@ class WakeWordEngine(
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var keywordSpotter: KeywordSpotter? = null
     private var loadedThreshold: Float = -1f
+    private var loadedWakeKey: String = ""
     private var listenJob: Job? = null
     private val isRunning = AtomicBoolean(false)
     private val commandPending = AtomicBoolean(false)
@@ -957,25 +1180,50 @@ class WakeWordEngine(
     }
 
     private fun ensureSpotterInitialized(threshold: Float): KeywordSpotter? {
-        if (keywordSpotter != null && kotlin.math.abs(loadedThreshold - threshold) < 0.001f) {
+        val preset = AliaSettingsStore.getWakeWordPreset(context)
+        val customPhrase = AliaSettingsStore.getCustomWakePhrase(context)
+        val wakeKey = "\${preset.id}|\$customPhrase"
+        if (keywordSpotter != null && kotlin.math.abs(loadedThreshold - threshold) < 0.001f && loadedWakeKey == wakeKey) {
             return keywordSpotter
         }
         runCatching { keywordSpotter?.release() }
         keywordSpotter = null
 
+        val tryCustomOrPreset = preset != WakeWordPreset.HEY_ALIA_BOTH
+        if (tryCustomOrPreset) {
+            val loaded = runCatching {
+                loadSpotterFromFilesDir(preset, customPhrase, threshold)
+            }.getOrElse { err ->
+                Log.w(TAG, "Custom/preset wake word failed (\${err.message}), rolling back to Hey Alia & Alia")
+                onStatusChanged("Wake word rolled back to Hey Alia & Alia (\${err.message ?: "unsupported"})")
+                null
+            }
+            if (loaded != null) {
+                keywordSpotter = loaded
+                loadedThreshold = threshold
+                loadedWakeKey = wakeKey
+                return loaded
+            }
+            // Safe rollback to default bundled wake word
+            AliaSettingsStore.setWakeWordPreset(context, WakeWordPreset.HEY_ALIA_BOTH)
+        }
+
         return runCatching {
-            val modelConfig = getKwsModelConfig(type = 1)
+            val assetDir = KWS_ASSET_DIR
+            val modelConfig = buildAssetModelConfig(assetDir)
+                ?: getKwsModelConfig(type = 1)
                 ?: error("Sherpa KWS model config unavailable")
             val config = KeywordSpotterConfig(
                 featConfig = getFeatureConfig(sampleRate = 16000, featureDim = 80),
                 modelConfig = modelConfig,
-                keywordsFile = getKeywordsFile(type = 1),
+                keywordsFile = "\$assetDir/keywords.txt",
                 keywordsScore = 2.0f,
                 keywordsThreshold = threshold
             )
             KeywordSpotter(assetManager = context.assets, config = config).also {
                 keywordSpotter = it
                 loadedThreshold = threshold
+                loadedWakeKey = "\${WakeWordPreset.HEY_ALIA_BOTH.id}|"
             }
         }.getOrElse { error ->
             Log.w(
@@ -987,8 +1235,116 @@ class WakeWordEngine(
         }
     }
 
+    private fun buildAssetModelConfig(assetDir: String): OnlineModelConfig? {
+        val entries = runCatching { context.assets.list(assetDir)?.toList().orEmpty() }.getOrDefault(emptyList())
+        if (entries.isEmpty()) return null
+        val encoder = entries.firstOrNull { it.startsWith("encoder") && it.endsWith(".int8.onnx") }
+            ?: entries.firstOrNull { it.startsWith("encoder") && it.endsWith(".onnx") }
+            ?: return null
+        val decoder = entries.firstOrNull { it.startsWith("decoder") && it.endsWith(".int8.onnx") }
+            ?: entries.firstOrNull { it.startsWith("decoder") && it.endsWith(".onnx") }
+            ?: return null
+        val joiner = entries.firstOrNull { it.startsWith("joiner") && it.endsWith(".int8.onnx") }
+            ?: entries.firstOrNull { it.startsWith("joiner") && it.endsWith(".onnx") }
+            ?: return null
+        if ("tokens.txt" !in entries) return null
+        return OnlineModelConfig(
+            transducer = OnlineTransducerModelConfig(
+                encoder = "\$assetDir/\$encoder",
+                decoder = "\$assetDir/\$decoder",
+                joiner = "\$assetDir/\$joiner"
+            ),
+            tokens = "\$assetDir/tokens.txt",
+            modelType = "zipformer",
+            numThreads = 2,
+            debug = false,
+            provider = "cpu"
+        )
+    }
+
+    private fun loadSpotterFromFilesDir(
+        preset: WakeWordPreset,
+        customPhrase: String,
+        threshold: Float
+    ): KeywordSpotter {
+        val targetDir = File(context.filesDir, "kws_model")
+        val assetDir = KWS_ASSET_DIR
+        val assetList = context.assets.list(assetDir)?.toList().orEmpty()
+        require(assetList.isNotEmpty()) { "Offline wake model assets missing" }
+
+        val encoderName = assetList.firstOrNull { it.startsWith("encoder") && it.endsWith(".int8.onnx") }
+            ?: assetList.firstOrNull { it.startsWith("encoder") && it.endsWith(".onnx") }
+            ?: error("Missing encoder model")
+        val decoderName = assetList.firstOrNull { it.startsWith("decoder") && it.endsWith(".int8.onnx") }
+            ?: assetList.firstOrNull { it.startsWith("decoder") && it.endsWith(".onnx") }
+            ?: error("Missing decoder model")
+        val joinerName = assetList.firstOrNull { it.startsWith("joiner") && it.endsWith(".int8.onnx") }
+            ?: assetList.firstOrNull { it.startsWith("joiner") && it.endsWith(".onnx") }
+            ?: error("Missing joiner model")
+
+        val filesToCopy = buildList {
+            add(encoderName)
+            add(decoderName)
+            add(joinerName)
+            add("tokens.txt")
+            if ("bpe_pieces.txt" in assetList) add("bpe_pieces.txt")
+            preset.assetKeywordsFile?.let { if (it in assetList) add(it) }
+        }
+        targetDir.mkdirs()
+        for (name in filesToCopy) {
+            val dest = File(targetDir, name)
+            if (!dest.exists() || dest.length() == 0L) {
+                context.assets.open("\$assetDir/\$name").use { input ->
+                    dest.outputStream().use { output -> input.copyTo(output) }
+                }
+            }
+        }
+
+        val keywordsPath = if (preset == WakeWordPreset.CUSTOM) {
+            val piecesFile = File(targetDir, "bpe_pieces.txt")
+            require(piecesFile.exists()) { "Custom wake vocabulary unavailable" }
+            val pieces = CustomWakeWordEncoder.parsePieceScores(piecesFile.readText())
+            val tokens = File(targetDir, "tokens.txt").readLines()
+                .mapNotNull { it.trim().split(Regex("\\\\s+")).firstOrNull() }
+                .filter { it.isNotEmpty() && it !in setOf("<blk>", "<sos/eos>", "<unk>") }
+                .toSet()
+            when (val encoded = CustomWakeWordEncoder.encode(customPhrase, pieces, tokens)) {
+                is WakeWordEncodeResult.Success -> {
+                    val out = File(targetDir, "keywords_active.txt")
+                    out.writeText(encoded.keywordsLine + "\\n")
+                    out.absolutePath
+                }
+                is WakeWordEncodeResult.Invalid -> error(encoded.reason)
+            }
+        } else {
+            val assetKw = preset.assetKeywordsFile ?: "keywords.txt"
+            File(targetDir, assetKw).absolutePath
+        }
+
+        val config = KeywordSpotterConfig(
+            featConfig = getFeatureConfig(sampleRate = 16000, featureDim = 80),
+            modelConfig = OnlineModelConfig(
+                transducer = OnlineTransducerModelConfig(
+                    encoder = File(targetDir, encoderName).absolutePath,
+                    decoder = File(targetDir, decoderName).absolutePath,
+                    joiner = File(targetDir, joinerName).absolutePath
+                ),
+                tokens = File(targetDir, "tokens.txt").absolutePath,
+                modelType = "zipformer",
+                numThreads = 2,
+                debug = false,
+                provider = "cpu"
+            ),
+            keywordsFile = keywordsPath,
+            keywordsScore = 2.0f,
+            keywordsThreshold = threshold
+        )
+        return KeywordSpotter(assetManager = null, config = config)
+    }
+
     companion object {
         private const val TAG = "WakeWordEngine"
+        const val KWS_ASSET_DIR = "sherpa-onnx-kws-zipformer-gigaspeech-3.3M-2024-01-01"
     }
 }
 `,
@@ -1341,6 +1697,10 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
             "chrome", "camera", "messages", "sms",
             "calculator", "gallery", "photos", "music", "clock", "settings", "wifi", "bluetooth", "dialer",
             "data", "mobile data", "data connection", "cellular", "internet", "network", "control panel", "internet panel",
+            "play", "song", "songs", "track", "pause", "pause music", "resume", "resume music", "stop music",
+            "next song", "previous song", "skip", "spotify", "youtube music", "vlc",
+            "brightness", "brightness up", "brightness down", "increase brightness", "lower brightness",
+            "dim", "dim screen", "brighter", "darker", "screen", "maximum", "minimum", "percent",
             "what is", "plus", "minus", "times", "multiplied by", "divided by", "over",
             "hi", "hello", "good morning", "good afternoon", "good evening", "how are you", "thank you", "help",
             "hour", "hours", "minute", "minutes", "second", "seconds", "am", "pm", "o'clock",
@@ -1377,6 +1737,11 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
 
         // Inject cached launchable installed app name tokens discovered via <queries>
         for (token in com.alia.assistant.intent.InstalledAppResolver.getCachedGrammarTokens(context, maxTokens = 160)) {
+            phrases.add(token)
+        }
+
+        // Inject cached local music title/artist words when audio permission is granted
+        for (token in com.alia.assistant.intent.LocalMusicResolver.getCachedGrammarTokens(context, maxTokens = 120)) {
             phrases.add(token)
         }
 
@@ -1616,6 +1981,13 @@ import java.util.Locale
 import kotlin.math.PI
 import kotlin.math.sin
 
+data class OfflineVoiceOption(
+    val name: String,
+    val label: String,
+    val genderHint: TtsVoiceMode,
+    val localeTag: String
+)
+
 class WakeFeedbackHelper(private val context: Context) {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
@@ -1630,10 +2002,95 @@ class WakeFeedbackHelper(private val context: Context) {
                     runCatching {
                         tts?.language = Locale.getDefault()
                         ttsReady = true
+                        applySavedVoice()
                     }
                 }
             }
         }
+    }
+
+    fun getOfflineVoiceOptions(): List<OfflineVoiceOption> {
+        val engine = tts ?: return emptyList()
+        if (!ttsReady) return emptyList()
+        val voices = runCatching { engine.voices.orEmpty() }.getOrDefault(emptyList())
+        val defaultLang = Locale.getDefault().language
+        return voices
+            .filter { !it.isNetworkConnectionRequired }
+            .filter { it.locale.language == defaultLang || it.locale.language == "en" }
+            .sortedWith(compareBy({ it.locale.toLanguageTag() }, { it.name }))
+            .take(12)
+            .map { voice ->
+                val hint = classifyGenderHint(voice.name)
+                val shortCode = voice.name.substringAfterLast("-").uppercase(Locale.US)
+                val genderLabel = when (hint) {
+                    TtsVoiceMode.FEMALE -> "Female"
+                    TtsVoiceMode.MALE -> "Male"
+                    TtsVoiceMode.DEFAULT -> "Local"
+                }
+                OfflineVoiceOption(
+                    name = voice.name,
+                    label = "\$genderLabel · \${voice.locale.toLanguageTag()} (\$shortCode)",
+                    genderHint = hint,
+                    localeTag = voice.locale.toLanguageTag()
+                )
+            }
+    }
+
+    fun hasOfflineVoiceForMode(mode: TtsVoiceMode): Boolean {
+        if (mode == TtsVoiceMode.DEFAULT) return true
+        return getOfflineVoiceOptions().any { it.genderHint == mode }
+    }
+
+    fun applySavedVoice() {
+        val engine = tts ?: return
+        if (!ttsReady) return
+        val mode = AliaSettingsStore.getTtsVoiceMode(context)
+        val savedName = AliaSettingsStore.getTtsVoiceName(context)
+        val offlineVoices = runCatching {
+            engine.voices.orEmpty().filter { !it.isNetworkConnectionRequired }
+        }.getOrDefault(emptyList())
+
+        val selected = when {
+            savedName.isNotEmpty() -> offlineVoices.firstOrNull { it.name == savedName }
+            mode == TtsVoiceMode.DEFAULT -> null
+            else -> offlineVoices.firstOrNull {
+                (it.locale.language == Locale.getDefault().language || it.locale.language == "en") &&
+                    classifyGenderHint(it.name) == mode
+            }
+        }
+
+        runCatching {
+            if (selected != null) {
+                engine.voice = selected
+                engine.setPitch(1.0f)
+            } else {
+                engine.language = Locale.getDefault()
+                when (mode) {
+                    TtsVoiceMode.MALE -> engine.setPitch(0.84f)
+                    TtsVoiceMode.FEMALE -> engine.setPitch(1.06f)
+                    TtsVoiceMode.DEFAULT -> engine.setPitch(1.0f)
+                }
+            }
+        }
+    }
+
+    private fun classifyGenderHint(voiceName: String): TtsVoiceMode {
+        val lower = voiceName.lowercase(Locale.US)
+        if (
+            lower.contains("female") || lower.contains("woman") ||
+            lower.contains("-f-") || lower.endsWith("-f") ||
+            listOf("sfg", "iog", "tpf", "sfb", "fis").any { lower.contains("-\$it") || lower.contains("x-\$it") }
+        ) {
+            return TtsVoiceMode.FEMALE
+        }
+        if (
+            lower.contains("male") || lower.contains("man") ||
+            lower.contains("-m-") || lower.endsWith("-m") ||
+            listOf("iol", "iom", "tpc", "gba", "rjs", "tpd").any { lower.contains("-\$it") || lower.contains("x-\$it") }
+        ) {
+            return TtsVoiceMode.MALE
+        }
+        return TtsVoiceMode.DEFAULT
     }
 
     fun playWakeChimeAndVibrate() {
@@ -1645,9 +2102,15 @@ class WakeFeedbackHelper(private val context: Context) {
 
     fun speakOffline(text: String) {
         if (!ttsReady || text.isBlank()) return
+        applySavedVoice()
         runCatching {
             tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, "alia_reply")
         }
+    }
+
+    fun testCurrentVoice() {
+        val label = AliaSettingsStore.getActiveWakeDisplayLabel(context)
+        speakOffline("Hi, I am listening offline. Just say \$label whenever you need help.")
     }
 
     fun stopSpeaking() {
