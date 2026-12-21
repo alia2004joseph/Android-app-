@@ -420,6 +420,373 @@ object ContactResolver {
 `,
   },
   {
+    path: 'app/src/main/java/com/alia/assistant/intent/InstalledAppResolver.kt',
+    name: 'InstalledAppResolver.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary:
+      'Local launchable installed-app scanner (<queries> MAIN/LAUNCHER) with in-memory cache, custom app nicknames, built-in phonetic mishearing aliases (e.g. WhatsApp), and fuzzy/phonetic ranking.',
+    content: `package com.alia.assistant.intent
+
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
+import com.alia.assistant.voice.AppAlias
+import java.util.Locale
+import kotlin.math.max
+
+data class InstalledAppEntry(
+    val packageName: String,
+    val displayName: String
+)
+
+data class AppMatchCandidate(
+    val app: InstalledAppEntry,
+    val score: Float,
+    val matchedVia: String
+)
+
+sealed class AppResolution {
+    data class DirectOpen(
+        val app: InstalledAppEntry,
+        val score: Float,
+        val reason: String
+    ) : AppResolution()
+
+    data class NeedsClarification(
+        val query: String,
+        val prompt: String,
+        val candidates: List<AppMatchCandidate>
+    ) : AppResolution()
+
+    data class NoMatch(val query: String) : AppResolution()
+}
+
+/**
+ * 100% local installed-app resolver. Uses Android 11+ <queries> MAIN/LAUNCHER
+ * visibility (never QUERY_ALL_PACKAGES) and caches launchable apps in memory.
+ *
+ * Scoring functions (resolve, scoreAndRankCandidates) are pure Kotlin/JVM so they
+ * can be unit-tested without Android framework stubs.
+ */
+object InstalledAppResolver {
+
+    const val AUTO_OPEN_MIN_SCORE = 0.78f
+    const val AUTO_OPEN_MIN_MARGIN = 0.14f
+    const val CLARIFY_MIN_SCORE = 0.56f
+    private const val CACHE_TTL_MS = 60_000L
+
+    @Volatile
+    private var cachedApps: List<InstalledAppEntry> = emptyList()
+
+    @Volatile
+    private var lastCacheMs: Long = 0L
+
+    /**
+     * Built-in phonetic mishearing aliases tailored for the compact 40 MB Vosk model
+     * where brand names like "WhatsApp" are out-of-vocabulary and decoded as "what's up".
+     */
+    internal val BUILTIN_APP_ALIASES: Map<String, String> = mapOf(
+        "what s up" to "whatsapp",
+        "whats up" to "whatsapp",
+        "what app" to "whatsapp",
+        "whats app" to "whatsapp",
+        "what stop" to "whatsapp",
+        "watts app" to "whatsapp",
+        "was up" to "whatsapp",
+        "what sap" to "whatsapp",
+        "watsapp" to "whatsapp",
+        "what s app" to "whatsapp",
+        "what s up business" to "whatsapp business",
+        "whats up business" to "whatsapp business",
+        "business whatsapp" to "whatsapp business",
+        "whatsapp biz" to "whatsapp business",
+        "what app business" to "whatsapp business",
+        "you tube" to "youtube",
+        "u tube" to "youtube",
+        "yu tube" to "youtube",
+        "tele gram" to "telegram",
+        "tell a gram" to "telegram",
+        "tele glam" to "telegram",
+        "tick tock" to "tiktok",
+        "tik tok" to "tiktok",
+        "tick talk" to "tiktok",
+        "face book" to "facebook",
+        "fb" to "facebook",
+        "insta gram" to "instagram",
+        "insta" to "instagram",
+        "google chrome" to "chrome",
+        "web browser" to "chrome",
+        "browser" to "chrome",
+        "setting" to "settings",
+        "phone settings" to "settings",
+        "system settings" to "settings",
+        "sms" to "messages",
+        "text messages" to "messages",
+        "texts" to "messages",
+        "messaging" to "messages",
+        "calc" to "calculator",
+        "math app" to "calculator",
+        "photos" to "gallery",
+        "pictures" to "gallery",
+        "music player" to "music",
+        "songs" to "music",
+        "dialer" to "phone",
+        "cam" to "camera"
+    )
+
+    fun loadInstalledApps(context: Context, forceRefresh: Boolean = false): List<InstalledAppEntry> {
+        val now = System.currentTimeMillis()
+        val existing = cachedApps
+        if (!forceRefresh && existing.isNotEmpty() && (now - lastCacheMs) < CACHE_TTL_MS) {
+            return existing
+        }
+
+        val pm = context.packageManager
+        val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                pm.queryIntentActivities(intent, PackageManager.ResolveInfoFlags.of(0L))
+            } else {
+                @Suppress("DEPRECATION")
+                pm.queryIntentActivities(intent, 0)
+            }
+        }.getOrDefault(emptyList())
+
+        val dedup = linkedMapOf<String, InstalledAppEntry>()
+        for (info in resolved) {
+            val pkg = info.activityInfo?.packageName?.trim().orEmpty()
+            if (pkg.isEmpty() || pkg == context.packageName) continue
+            val label = runCatching { info.loadLabel(pm)?.toString()?.trim() }
+                .getOrNull()
+                .orEmpty()
+            if (label.isNotEmpty() && pkg !in dedup) {
+                dedup[pkg] = InstalledAppEntry(packageName = pkg, displayName = label)
+            }
+        }
+
+        val list = dedup.values.sortedBy { it.displayName.lowercase(Locale.US) }
+        cachedApps = list
+        lastCacheMs = now
+        return list
+    }
+
+    fun getCachedGrammarTokens(context: Context, maxTokens: Int = 160): List<String> {
+        val apps = if (cachedApps.isNotEmpty()) cachedApps else loadInstalledApps(context)
+        val tokens = linkedSetOf<String>()
+        for (app in apps) {
+            val parts = app.displayName.lowercase(Locale.US).split(Regex("\\\\s+"))
+            for (part in parts) {
+                val clean = part.replace(Regex("[^a-z']"), "")
+                if (clean.length >= 2) {
+                    tokens.add(clean)
+                    if (tokens.size >= maxTokens) return tokens.toList()
+                }
+            }
+        }
+        return tokens.toList()
+    }
+
+    fun resolve(
+        rawQuery: String,
+        apps: List<InstalledAppEntry>,
+        aliases: List<AppAlias> = emptyList()
+    ): AppResolution {
+        val cleanQuery = ContactResolver.normalizeName(rawQuery)
+        if (cleanQuery.isBlank() || apps.isEmpty()) {
+            return AppResolution.NoMatch(rawQuery.trim())
+        }
+
+        val ranked = scoreAndRankCandidates(cleanQuery, apps, aliases)
+        if (ranked.isEmpty() || ranked.first().score < CLARIFY_MIN_SCORE) {
+            return AppResolution.NoMatch(rawQuery.trim())
+        }
+
+        val top = ranked.first()
+        val second = ranked.getOrNull(1)
+        val marginOk = second == null || (top.score - second.score) >= AUTO_OPEN_MIN_MARGIN
+
+        if (top.score >= AUTO_OPEN_MIN_SCORE && marginOk) {
+            return AppResolution.DirectOpen(
+                app = top.app,
+                score = top.score,
+                reason = top.matchedVia
+            )
+        }
+
+        val close = ranked
+            .filter { it.score >= CLARIFY_MIN_SCORE && (top.score - it.score) <= 0.16f }
+            .take(3)
+            .ifEmpty { listOf(top) }
+
+        val prompt = if (close.size >= 2) {
+            val names = close.take(2).joinToString(" or ") { it.app.displayName }
+            "Did you mean \$names?"
+        } else {
+            "Did you mean \${top.app.displayName}?"
+        }
+
+        return AppResolution.NeedsClarification(
+            query = rawQuery.trim(),
+            prompt = prompt,
+            candidates = close
+        )
+    }
+
+    fun scoreAndRankCandidates(
+        rawQuery: String,
+        apps: List<InstalledAppEntry>,
+        aliases: List<AppAlias> = emptyList()
+    ): List<AppMatchCandidate> {
+        val normalizedQuery = ContactResolver.normalizeName(rawQuery)
+        if (normalizedQuery.isBlank()) return emptyList()
+
+        // 1. User-taught local aliases (highest priority)
+        val customTargets = aliases.mapNotNull { alias ->
+            val aliasNorm = ContactResolver.normalizeName(alias.spokenAlias)
+            if (aliasNorm.isEmpty()) null
+            else {
+                val sim = ContactResolver.stringSimilarity(normalizedQuery, aliasNorm)
+                if (aliasNorm == normalizedQuery || sim >= 0.84f) {
+                    val weight = if (aliasNorm == normalizedQuery) 0.99f else 0.92f * sim
+                    Triple(ContactResolver.normalizeName(alias.targetAppName), alias.packageName.trim(), weight)
+                } else null
+            }
+        }
+
+        // 2. Built-in mishearing/phonetic aliases
+        val builtinTargets = mutableListOf<Pair<String, Float>>()
+        val directBuiltin = BUILTIN_APP_ALIASES[normalizedQuery]
+        if (directBuiltin != null) {
+            builtinTargets.add(directBuiltin to 0.97f)
+        } else {
+            for ((spoken, target) in BUILTIN_APP_ALIASES) {
+                val sim = ContactResolver.stringSimilarity(normalizedQuery, spoken)
+                if (sim >= 0.86f && spoken.length >= 4) {
+                    builtinTargets.add(target to (0.91f * sim))
+                }
+            }
+        }
+
+        return apps.mapNotNull { app ->
+            val scored = scoreSingleApp(normalizedQuery, app, customTargets, builtinTargets)
+            if (scored.score > 0f) scored else null
+        }.sortedByDescending { it.score }
+    }
+
+    private fun scoreSingleApp(
+        query: String,
+        app: InstalledAppEntry,
+        customTargets: List<Triple<String, String, Float>>,
+        builtinTargets: List<Pair<String, Float>>
+    ): AppMatchCandidate {
+        val appNorm = ContactResolver.normalizeName(app.displayName)
+        if (appNorm.isEmpty()) return AppMatchCandidate(app, 0f, "empty")
+
+        var bestScore = 0f
+        var bestReason = "fuzzy"
+
+        fun consider(score: Float, reason: String) {
+            if (score > bestScore) {
+                bestScore = score
+                bestReason = reason
+            }
+        }
+
+        // Custom user aliases
+        for ((targetNorm, pkg, weight) in customTargets) {
+            if (pkg.isNotEmpty() && pkg.equals(app.packageName, ignoreCase = true)) {
+                consider(weight, "saved app alias")
+            } else if (targetNorm == appNorm) {
+                consider(weight, "saved app alias")
+            } else if (targetNorm.isNotEmpty() && appNorm.startsWith(targetNorm)) {
+                consider((weight - 0.16f).coerceAtLeast(0f), "saved app alias")
+            } else if (targetNorm.isNotEmpty() && ContactResolver.stringSimilarity(targetNorm, appNorm) >= 0.82f) {
+                consider((weight * 0.90f).coerceAtMost(0.93f), "saved app alias")
+            }
+        }
+
+        // Built-in phonetic mishearing aliases (exact target strongly beats prefix like "WhatsApp Business")
+        for ((targetNorm, weight) in builtinTargets) {
+            if (appNorm == targetNorm) {
+                consider(weight, "phonetic alias")
+            } else if (appNorm.startsWith(targetNorm) || appNorm.contains(targetNorm)) {
+                consider((weight - 0.23f).coerceAtLeast(0f), "phonetic alias partial")
+            }
+        }
+
+        // Exact normalized name match
+        if (query == appNorm) {
+            consider(1.0f, "exact")
+        }
+
+        val queryTokens = query.split(" ").filter { it.isNotBlank() }
+        val appTokens = appNorm.split(" ").filter { it.isNotBlank() }
+
+        // Token overlap
+        if (queryTokens.size == 1 && appTokens.contains(queryTokens[0])) {
+            val isFirst = appTokens.firstOrNull() == queryTokens[0]
+            consider(if (isFirst) 0.80f else 0.75f, "token match")
+        } else if (queryTokens.isNotEmpty() && appTokens.isNotEmpty()) {
+            val hits = queryTokens.count { qt ->
+                appTokens.any { at -> at == qt || (qt.length >= 3 && ContactResolver.stringSimilarity(qt, at) >= 0.84f) }
+            }
+            if (hits > 0) {
+                val ratio = hits.toFloat() / max(queryTokens.size, appTokens.size).toFloat()
+                val coverage = hits.toFloat() / queryTokens.size.toFloat()
+                consider(0.62f + (ratio * 0.18f) + (coverage * 0.10f), "token overlap")
+            }
+        }
+
+        // Prefix & substring match
+        if (appNorm.startsWith(query) && query.length >= 3) {
+            consider(0.76f, "prefix")
+        } else if (appNorm.contains(query) && query.length >= 3) {
+            consider(0.68f, "partial")
+        }
+
+        // Full & token edit-distance / Jaro-Winkler similarity
+        val fullSim = ContactResolver.stringSimilarity(query, appNorm)
+        if (fullSim >= 0.68f) {
+            consider(fullSim * 0.90f, "fuzzy similarity")
+        }
+        val compactQuery = query.replace(" ", "")
+        val compactApp = appNorm.replace(" ", "")
+        if (compactQuery.length >= 4 && compactApp.length >= 4) {
+            val compactSim = ContactResolver.stringSimilarity(compactQuery, compactApp)
+            if (compactSim >= 0.74f) {
+                consider(compactSim * 0.92f, "compact fuzzy")
+            }
+        }
+
+        // Phonetic key similarity
+        val qPh = ContactResolver.phoneticKey(query)
+        val aPh = ContactResolver.phoneticKey(appNorm)
+        if (qPh.isNotEmpty() && aPh.isNotEmpty()) {
+            if (qPh == aPh) {
+                consider(0.82f, "phonetic exact")
+            } else if (qPh.length >= 3 && aPh.length >= 3 && ContactResolver.levenshteinDistance(qPh, aPh) <= 1) {
+                consider(0.74f, "phonetic near")
+            }
+        }
+
+        return AppMatchCandidate(app, bestScore.coerceIn(0f, 1f), bestReason)
+    }
+
+    fun knownBareAppWords(): Set<String> = KNOWN_BARE_APP_WORDS
+
+    private val KNOWN_BARE_APP_WORDS = setOf(
+        "whatsapp", "what's up", "whats up", "what app", "whats app", "what stop", "watts app",
+        "whatsapp business", "what's up business", "youtube", "you tube", "telegram", "tele gram",
+        "tiktok", "tick tock", "tik tok", "facebook", "face book", "instagram", "insta gram",
+        "chrome", "browser", "camera", "messages", "sms", "texts", "calculator", "gallery",
+        "photos", "music", "wifi", "wi-fi", "bluetooth", "settings", "clock", "dialer", "phone"
+    )
+}
+`,
+  },
+  {
     path: 'app/src/main/java/com/alia/assistant/intent/LocalIntentMatcher.kt',
     name: 'LocalIntentMatcher.kt',
     category: 'kotlin',
@@ -486,9 +853,12 @@ sealed class ParsedIntent(val intentLabel: String) {
     data class Timer(val seconds: Int, val label: String) : ParsedIntent("set_timer")
     data class MathQuery(val expression: String, val formattedAnswer: String) : ParsedIntent("offline_math")
     data class TeachAlias(val spokenAlias: String, val targetName: String) : ParsedIntent("teach_contact_alias")
+    data class TeachAppAlias(val spokenAlias: String, val targetAppName: String) : ParsedIntent("teach_app_alias")
     data class CallContact(val query: String) : ParsedIntent("call_contact")
     data class SetAlarm(val hour24: Int, val minute: Int, val timeLabel: String) : ParsedIntent("set_alarm")
     data class OpenApp(val target: AppTarget) : ParsedIntent("open_\${target.name.lowercase()}")
+    data class OpenAppQuery(val query: String) : ParsedIntent("open_app")
+    data object CloseApp : ParsedIntent("close_app")
     data class Greeting(val reply: String) : ParsedIntent("greeting")
     data class Unknown(val cleanedText: String) : ParsedIntent("unknown")
 }
@@ -505,7 +875,8 @@ object LocalIntentMatcher {
         val displayName: String,
         val phoneLabel: String,
         val maskedNumber: String,
-        val rawNumber: String
+        val rawNumber: String,
+        val packageName: String? = null
     )
 
     data class ExecutionReport(
@@ -551,7 +922,20 @@ object LocalIntentMatcher {
 
         val lower = cleaned.lowercase(Locale.US)
 
-        // 0. Local nickname teaching ("When I say Chris, I mean Christopher")
+        // 0a. Local app nickname teaching ("When I say chats, open WhatsApp")
+        val appAliasMatch = Regex(
+            """^(?:when(?:ever)?\\s+i\\s+say|if\\s+i\\s+say)\\s+(.+?)\\s*,?\\s*(?:open|launch|start)\\s+(.+)$""",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (appAliasMatch != null) {
+            val alias = appAliasMatch.groupValues[1].trim().trim('"', '\\'')
+            val targetApp = appAliasMatch.groupValues[2].trim().trim('"', '\\'')
+            if (alias.isNotEmpty() && targetApp.isNotEmpty()) {
+                return ParsedIntent.TeachAppAlias(alias, targetApp)
+            }
+        }
+
+        // 0b. Local contact nickname teaching ("When I say Chris, I mean Christopher")
         val aliasMatch = Regex(
             """^(?:when(?:ever)?\\s+i\\s+say|if\\s+i\\s+say)\\s+(.+?)\\s*,?\\s*(?:i\\s+mean|call|that\\s+means|use)\\s+(.+)$""",
             RegexOption.IGNORE_CASE
@@ -564,9 +948,22 @@ object LocalIntentMatcher {
             }
         }
 
-        // 1. Lights / Flashlight / Torch (including natural phrases like "I need some light")
+        // 0c. Close app / Go Home (checked BEFORE flashlight "close" rules so "close app" never turns off torch)
         val mentionsLight = Regex("""\\b(light|lights|flashlight|flashlights|torch|lamp)\\b""").containsMatchIn(lower) ||
             lower.contains("flash light")
+        val isCloseAppPhrase = !mentionsLight && (
+            Regex("""^(?:go\\s+home|go\\s+to\\s+home|go\\s+to\\s+(?:the\\s+)?home\\s+screen|home\\s+screen|back\\s+to\\s+home|take\\s+me\\s+home|home)$""").containsMatchIn(lower) ||
+            Regex("""^(?:close|exit|minimize|minimise|leave|quit|dismiss|shut\\s+down)\\s+(?:this\\s+|the\\s+|current\\s+|my\\s+)?(?:app|application|screen|window|.+)$""").containsMatchIn(lower) ||
+            lower == "exit" ||
+            lower == "minimize" ||
+            lower == "minimise" ||
+            lower == "close"
+        )
+        if (isCloseAppPhrase) {
+            return ParsedIntent.CloseApp
+        }
+
+        // 1. Lights / Flashlight / Torch (including natural phrases like "I need some light")
         val wantsOn = Regex("""\\b(turn on|switch on|put on|on|enable|open|need|want|give|shine)\\b""").containsMatchIn(lower)
         val wantsOff = Regex("""\\b(turn off|turn of|switch off|switch of|put off|shut off|off|of|disable|kill|close|stop)\\b""").containsMatchIn(lower)
 
@@ -651,22 +1048,53 @@ object LocalIntentMatcher {
             return ParsedIntent.SetAlarm(hour24, minute, label)
         }
 
-        // 8. Apps & Quick Settings
-        if (lower.contains("whatsapp business")) return ParsedIntent.OpenApp(AppTarget.WHATSAPP_BUSINESS)
-        if (lower.contains("whatsapp")) return ParsedIntent.OpenApp(AppTarget.WHATSAPP)
-        if (lower.contains("youtube")) return ParsedIntent.OpenApp(AppTarget.YOUTUBE)
-        if (lower.contains("telegram")) return ParsedIntent.OpenApp(AppTarget.TELEGRAM)
-        if (lower.contains("chrome") || lower.contains("browser")) return ParsedIntent.OpenApp(AppTarget.CHROME)
-        if (lower.contains("camera") || lower.contains("take a photo") || lower.contains("selfie")) return ParsedIntent.OpenApp(AppTarget.CAMERA)
-        if (lower.contains("message") || lower.contains("sms") || lower.contains("texts")) return ParsedIntent.OpenApp(AppTarget.MESSAGES)
-        if (lower.contains("calculator")) return ParsedIntent.OpenApp(AppTarget.CALCULATOR)
-        if (lower.contains("gallery") || lower.contains("photos")) return ParsedIntent.OpenApp(AppTarget.GALLERY)
-        if (lower.contains("music")) return ParsedIntent.OpenApp(AppTarget.MUSIC)
-        if (lower.contains("wifi") || lower.contains("wi-fi")) return ParsedIntent.OpenApp(AppTarget.WIFI)
-        if (lower.contains("bluetooth")) return ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
-        if (lower.contains("settings")) return ParsedIntent.OpenApp(AppTarget.SETTINGS)
-        if (lower.contains("clock")) return ParsedIntent.OpenApp(AppTarget.CLOCK)
-        if (lower == "phone" || lower.contains("open phone") || lower.contains("dialer")) return ParsedIntent.OpenApp(AppTarget.PHONE)
+        // 8. System Shortcuts & Dynamic Installed Apps
+        if (lower.contains("take a photo") || lower.contains("selfie")) return ParsedIntent.OpenApp(AppTarget.CAMERA)
+        if (lower == "wifi" || lower == "wi-fi" || lower.contains("wifi settings") || lower.contains("wi-fi settings") || lower.contains("open wifi") || lower.contains("open wi-fi")) {
+            return ParsedIntent.OpenApp(AppTarget.WIFI)
+        }
+        if (lower == "bluetooth" || lower.contains("bluetooth settings") || lower.contains("open bluetooth")) {
+            return ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
+        }
+        if (lower == "settings" || lower == "open settings" || lower == "phone settings" || lower == "system settings") {
+            return ParsedIntent.OpenApp(AppTarget.SETTINGS)
+        }
+
+        val openAppMatch = Regex("""^(?:open|launch|start)\\s+(?:the\\s+|my\\s+)?(.+)$""", RegexOption.IGNORE_CASE).find(cleaned)
+        if (openAppMatch != null) {
+            val rawAppQuery = openAppMatch.groupValues[1]
+                .replace(Regex("\\\\s+(?:please|for me|now)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val rawLower = rawAppQuery.lowercase(Locale.US)
+            val appQuery = if (rawLower in InstalledAppResolver.knownBareAppWords()) {
+                rawAppQuery
+            } else {
+                rawAppQuery.replace(Regex("\\\\s+app$", RegexOption.IGNORE_CASE), "").trim()
+            }
+            if (appQuery.isNotEmpty()) {
+                val aqLower = appQuery.lowercase(Locale.US)
+                return when (aqLower) {
+                    "wifi", "wi-fi" -> ParsedIntent.OpenApp(AppTarget.WIFI)
+                    "bluetooth" -> ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
+                    "settings" -> ParsedIntent.OpenApp(AppTarget.SETTINGS)
+                    "camera" -> ParsedIntent.OpenApp(AppTarget.CAMERA)
+                    "clock", "alarms" -> ParsedIntent.OpenApp(AppTarget.CLOCK)
+                    else -> ParsedIntent.OpenAppQuery(appQuery)
+                }
+            }
+        }
+
+        // Bare known app names & common Vosk mishearings (e.g. "what's up", "WhatsApp", "YouTube")
+        if (lower in InstalledAppResolver.knownBareAppWords()) {
+            return when (lower) {
+                "wifi", "wi-fi" -> ParsedIntent.OpenApp(AppTarget.WIFI)
+                "bluetooth" -> ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
+                "settings" -> ParsedIntent.OpenApp(AppTarget.SETTINGS)
+                "camera" -> ParsedIntent.OpenApp(AppTarget.CAMERA)
+                "clock" -> ParsedIntent.OpenApp(AppTarget.CLOCK)
+                else -> ParsedIntent.OpenAppQuery(cleaned)
+            }
+        }
 
         // 9. Quick offline math
         trySolveOfflineMath(lower)?.let { (expr, ans) ->
@@ -747,6 +1175,14 @@ object LocalIntentMatcher {
         return "Calling \${option.displayName} (\${option.phoneLabel})"
     }
 
+    fun openClarificationOption(context: Context, option: ClarificationOption): String {
+        val pkg = option.packageName
+        if (!pkg.isNullOrBlank()) {
+            return launchPackage(context, pkg, option.displayName)
+        }
+        return dialClarificationOption(context, option)
+    }
+
     fun resolveClarificationReply(
         spokenReply: String,
         options: List<ClarificationOption>
@@ -756,7 +1192,7 @@ object LocalIntentMatcher {
         if (Regex("""\\b(no|cancel|stop|never mind|abort|wrong)\\b""").containsMatchIn(lower)) {
             return ClarificationSelection.Cancelled
         }
-        if (options.size == 1 && Regex("""\\b(yes|yeah|yep|correct|right|confirm|dial)\\b""").containsMatchIn(lower)) {
+        if (options.size == 1 && Regex("""\\b(yes|yeah|yep|correct|right|confirm|dial|open|launch)\\b""").containsMatchIn(lower)) {
             return ClarificationSelection.Selected(options[0])
         }
         if (Regex("""\\b(third|3rd|option 3|option three)\\b""").containsMatchIn(lower) && options.size >= 3) {
@@ -833,19 +1269,109 @@ object LocalIntentMatcher {
                     true
                 )
             }
+            is ParsedIntent.TeachAppAlias -> {
+                val installed = InstalledAppResolver.loadInstalledApps(context)
+                val match = InstalledAppResolver.resolve(parsed.targetAppName, installed)
+                val resolvedPkg = (match as? AppResolution.DirectOpen)?.app?.packageName.orEmpty()
+                val resolvedName = (match as? AppResolution.DirectOpen)?.app?.displayName ?: parsed.targetAppName
+                AliaSettingsStore.saveAppAlias(context, parsed.spokenAlias, resolvedName, resolvedPkg)
+                ExecutionReport(
+                    rawTranscript,
+                    "Saved! Saying \\"\${parsed.spokenAlias}\\" will open \$resolvedName.",
+                    parsed.intentLabel,
+                    true
+                )
+            }
+            is ParsedIntent.CloseApp -> {
+                ExecutionReport(rawTranscript, goHome(context), parsed.intentLabel, true)
+            }
             is ParsedIntent.CallContact -> handleCallContact(context, rawTranscript, parsed.query, parsed.intentLabel)
             is ParsedIntent.SetAlarm -> handleSetAlarm(context, rawTranscript, parsed, parsed.intentLabel)
             is ParsedIntent.OpenApp -> {
                 val reply = openAppTarget(context, parsed.target)
                 ExecutionReport(rawTranscript, reply, parsed.intentLabel, true)
             }
+            is ParsedIntent.OpenAppQuery -> handleOpenAppQuery(context, rawTranscript, parsed.query, parsed.intentLabel)
             is ParsedIntent.Greeting -> ExecutionReport(rawTranscript, parsed.reply, parsed.intentLabel, true)
             is ParsedIntent.Unknown -> ExecutionReport(
                 rawTranscript,
-                "Heard \\"\${parsed.cleanedText}\\" — try \\"Lights on\\", \\"Battery level\\", \\"Set timer for 5 minutes\\", or \\"Call Mom\\".",
+                "Heard \\"\${parsed.cleanedText}\\" — try \\"Lights on\\", \\"Open WhatsApp\\", \\"Close app\\", or \\"Call Mom\\".",
                 parsed.intentLabel,
                 false
             )
+        }
+    }
+
+    private fun handleOpenAppQuery(
+        context: Context,
+        original: String,
+        appQuery: String,
+        intentLabel: String
+    ): ExecutionReport {
+        val apps = InstalledAppResolver.loadInstalledApps(context)
+        val aliases = AliaSettingsStore.getAppAliases(context)
+        return when (val resolution = InstalledAppResolver.resolve(appQuery, apps, aliases)) {
+            is AppResolution.DirectOpen -> {
+                val reply = launchPackage(context, resolution.app.packageName, resolution.app.displayName)
+                ExecutionReport(original, reply, "open_\${resolution.app.displayName.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_")}", true)
+            }
+            is AppResolution.NeedsClarification -> {
+                val options = resolution.candidates.map { cand ->
+                    ClarificationOption(
+                        id = "app_\${cand.app.packageName}",
+                        displayName = cand.app.displayName,
+                        phoneLabel = "Installed app",
+                        maskedNumber = cand.app.packageName,
+                        rawNumber = "",
+                        packageName = cand.app.packageName
+                    )
+                }
+                ExecutionReport(
+                    heardText = original,
+                    replyText = resolution.prompt,
+                    intentLabel = "app_clarification",
+                    matchedAction = true,
+                    clarificationPrompt = resolution.prompt,
+                    clarificationOptions = options
+                )
+            }
+            is AppResolution.NoMatch -> {
+                val qLower = appQuery.lowercase(Locale.US)
+                val fallback = when {
+                    qLower.contains("message") || qLower.contains("sms") || qLower.contains("text") ->
+                        openAppTarget(context, AppTarget.MESSAGES)
+                    qLower.contains("calc") -> openAppTarget(context, AppTarget.CALCULATOR)
+                    qLower.contains("gallery") || qLower.contains("photo") -> openAppTarget(context, AppTarget.GALLERY)
+                    qLower.contains("music") -> openAppTarget(context, AppTarget.MUSIC)
+                    qLower.contains("camera") -> openAppTarget(context, AppTarget.CAMERA)
+                    qLower.contains("phone") || qLower.contains("dialer") -> openAppTarget(context, AppTarget.PHONE)
+                    qLower.contains("setting") -> openAppTarget(context, AppTarget.SETTINGS)
+                    else -> null
+                }
+                if (fallback != null) {
+                    ExecutionReport(original, fallback, intentLabel, true)
+                } else {
+                    ExecutionReport(
+                        original,
+                        "I could not find an app matching \\"\$appQuery\\". Try teaching a nickname in Voice settings.",
+                        intentLabel,
+                        false
+                    )
+                }
+            }
+        }
+    }
+
+    private fun goHome(context: Context): String {
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(homeIntent)
+            "Going home"
+        }.getOrElse {
+            "Unable to return to home screen"
         }
     }
 
@@ -1254,7 +1780,7 @@ object AliaServiceState {
         val wakeDetectionCount: Int = 0,
         val lastWakeKeyword: String = "",
         val effectiveThreshold: Float = 0.15f,
-        val activeEngineName: String = RecognitionEngineMode.VOSK_GRAMMAR.label,
+        val activeEngineName: String = RecognitionEngineMode.AUTO_OFFLINE.label,
         val lastCandidates: List<RecognitionCandidate> = emptyList(),
         val selectedIntentLabel: String = "",
         val clarificationPrompt: String = "",
@@ -1429,6 +1955,12 @@ class AliaListeningService : Service() {
     private fun resolveActiveEngineDisplayName(): String {
         val mode = AliaSettingsStore.getEngineMode(applicationContext)
         return when (mode) {
+            RecognitionEngineMode.AUTO_OFFLINE ->
+                if (androidOnDeviceEngine.isAvailable(applicationContext)) {
+                    "\${androidOnDeviceEngine.displayName} (Auto)"
+                } else {
+                    "Vosk Offline (Auto Grammar)"
+                }
             RecognitionEngineMode.ANDROID_ON_DEVICE ->
                 if (androidOnDeviceEngine.isAvailable(applicationContext)) {
                     androidOnDeviceEngine.displayName
@@ -1498,7 +2030,18 @@ class AliaListeningService : Service() {
             }
             updateNotificationText("Alia is listening...")
 
-            val candidates = captureOnceWithSelectedEngine(mode, isFollowUp = false)
+            val capture = captureOnceWithSelectedEngine(mode, isFollowUp = false)
+            var candidates = capture.candidates
+            var usedEngineLabel = engineLabel
+
+            // Automatic open-vocabulary PCM retry when grammar decoding yields nothing
+            if (capture.usedGrammar && candidates.isEmpty() && capture.capturedPcm.isNotEmpty()) {
+                val retryCands = voskRecognizer.decodePcmOpenVocab(capture.capturedPcm)
+                if (retryCands.isNotEmpty()) {
+                    candidates = retryCands
+                    usedEngineLabel = "\$engineLabel (Open Retry)"
+                }
+            }
 
             if (candidates.isEmpty()) {
                 wakeWordEngine.clearCommandPending()
@@ -1507,11 +2050,12 @@ class AliaListeningService : Service() {
                     it.copy(
                         lastHeardText = "No command heard",
                         lastResponseText = fallbackMsg,
+                        activeEngineName = usedEngineLabel,
                         lastCandidates = emptyList(),
                         selectedIntentLabel = "none"
                     )
                 }
-                AliaSettingsStore.appendDebugLog(applicationContext, "WAKE=\$keywordLabel ENGINE=\$engineLabel -> (no speech)")
+                AliaSettingsStore.appendDebugLog(applicationContext, "WAKE=\$keywordLabel ENGINE=\$usedEngineLabel -> (no speech)")
                 siriOverlay.showResult("No command heard", fallbackMsg)
                 returnToWakeListening()
                 return@launch
@@ -1524,14 +2068,37 @@ class AliaListeningService : Service() {
                 )
             }
 
-            val report = LocalIntentMatcher.executeBestMatchDetailed(applicationContext, candidates)
+            var report = LocalIntentMatcher.executeBestMatchDetailed(applicationContext, candidates)
+
+            // If grammar decoding produced an unmatched phrase (e.g. OOV app name), re-decode buffered PCM open-vocab
+            if (capture.usedGrammar && !report.matchedAction && capture.capturedPcm.isNotEmpty()) {
+                val retryCands = voskRecognizer.decodePcmOpenVocab(capture.capturedPcm)
+                val existingTexts = candidates.map { it.text.lowercase() }.toSet()
+                val fresh = retryCands.filter { it.text.lowercase() !in existingTexts }
+                if (fresh.isNotEmpty()) {
+                    val retryReport = LocalIntentMatcher.executeBestMatchDetailed(applicationContext, fresh)
+                    usedEngineLabel = "\$engineLabel (Open Retry)"
+                    candidates = (candidates + fresh).take(10)
+                    if (retryReport.matchedAction) {
+                        report = retryReport
+                    }
+                }
+            }
+
             val latencyMs = System.currentTimeMillis() - startedMs
+            AliaServiceState.updateState {
+                it.copy(
+                    activeEngineName = usedEngineLabel,
+                    lastCandidates = candidates
+                )
+            }
             AliaSettingsStore.appendDebugLog(
                 applicationContext,
-                "WAKE=\$keywordLabel ENGINE=\$engineLabel (\${latencyMs}ms) HEARD='\${report.heardText}' INTENT=\${report.intentLabel} ALTS=\${candidates.joinToString(" | ") { it.text }}"
+                "WAKE=\$keywordLabel ENGINE=\$usedEngineLabel (\${latencyMs}ms) HEARD='\${report.heardText}' INTENT=\${report.intentLabel} ALTS=\${candidates.joinToString(" | ") { it.text }}"
             )
 
             if (report.clarificationOptions.isNotEmpty()) {
+                val isAppClarification = report.clarificationOptions.any { !it.packageName.isNullOrBlank() }
                 AliaServiceState.updateState {
                     it.copy(
                         phase = ListeningPhase.NEEDS_CLARIFICATION,
@@ -1548,20 +2115,28 @@ class AliaListeningService : Service() {
 
                 // Listen once for hands-free voice clarification if user hasn't tapped already
                 if (AliaServiceState.state.value.clarificationOptions.isNotEmpty()) {
-                    val followUp = captureOnceWithSelectedEngine(mode, isFollowUp = true)
+                    val followUp = captureOnceWithSelectedEngine(mode, isFollowUp = true).candidates
                     val activeOptions = AliaServiceState.state.value.clarificationOptions
                     if (followUp.isNotEmpty() && activeOptions.isNotEmpty()) {
                         var handled = false
                         for (cand in followUp) {
                             when (val sel = LocalIntentMatcher.resolveClarificationReply(cand.text, activeOptions)) {
                                 is LocalIntentMatcher.ClarificationSelection.Selected -> {
-                                    val dialReply = LocalIntentMatcher.dialClarificationOption(applicationContext, sel.option)
-                                    finishClarificationState(cand.text, dialReply, "call_clarified")
+                                    val reply = LocalIntentMatcher.openClarificationOption(applicationContext, sel.option)
+                                    finishClarificationState(
+                                        cand.text,
+                                        reply,
+                                        if (sel.option.packageName != null) "app_clarified" else "call_clarified"
+                                    )
                                     handled = true
                                     break
                                 }
                                 is LocalIntentMatcher.ClarificationSelection.Cancelled -> {
-                                    finishClarificationState(cand.text, "Call cancelled.", "call_cancelled")
+                                    finishClarificationState(
+                                        cand.text,
+                                        if (isAppClarification) "Cancelled." else "Call cancelled.",
+                                        if (isAppClarification) "app_cancelled" else "call_cancelled"
+                                    )
                                     handled = true
                                     break
                                 }
@@ -1570,7 +2145,13 @@ class AliaListeningService : Service() {
                         }
                         if (!handled) {
                             AliaServiceState.updateState {
-                                it.copy(lastResponseText = "Tap a contact below to call, or say cancel.")
+                                it.copy(
+                                    lastResponseText = if (isAppClarification) {
+                                        "Tap an app below to open, or say cancel."
+                                    } else {
+                                        "Tap a contact below to call, or say cancel."
+                                    }
+                                )
                             }
                         }
                     }
@@ -1593,11 +2174,17 @@ class AliaListeningService : Service() {
         }
     }
 
+    private data class CaptureResult(
+        val candidates: List<RecognitionCandidate>,
+        val capturedPcm: ShortArray,
+        val usedGrammar: Boolean
+    )
+
     private suspend fun captureOnceWithSelectedEngine(
         mode: RecognitionEngineMode,
         isFollowUp: Boolean
-    ): List<RecognitionCandidate> {
-        val useOnDeviceSystem = mode == RecognitionEngineMode.ANDROID_ON_DEVICE &&
+    ): CaptureResult {
+        val useOnDeviceSystem = (mode == RecognitionEngineMode.ANDROID_ON_DEVICE || mode == RecognitionEngineMode.AUTO_OFFLINE) &&
             androidOnDeviceEngine.isAvailable(applicationContext)
 
         if (useOnDeviceSystem) {
@@ -1605,6 +2192,7 @@ class AliaListeningService : Service() {
             wakeWordEngine.stop()
             if (!isFollowUp) {
                 wakeFeedbackHelper.playWakeChimeAndVibrate()
+                delay(220L)
             }
             siriOverlay.showListening(partialText = if (isFollowUp) "Say name, number, or cancel..." else "Say a command...")
             val outcome = androidOnDeviceEngine.recognizeOnce(
@@ -1616,10 +2204,9 @@ class AliaListeningService : Service() {
                     }
                 }
             )
-            return outcome.candidates
+            return CaptureResult(outcome.candidates, ShortArray(0), usedGrammar = false)
         }
 
-        // Pre-create Vosk session BEFORE chime/overlay so PcmPreRollBuffer replays every syllable cleanly
         val useGrammar = mode != RecognitionEngineMode.VOSK_OPEN
         val session = voskRecognizer.createSession(useGrammar = useGrammar) { partial ->
             serviceScope.launch {
@@ -1635,28 +2222,40 @@ class AliaListeningService : Service() {
 
         return if (session != null) {
             try {
-                wakeWordEngine.captureCommandWithOpenMic(
+                // 220 ms chime guard + skip stale pre-roll prevents the 90 ms wake chime from polluting Vosk
+                val cands = wakeWordEngine.captureCommandWithOpenMic(
                     session = session,
-                    chimeGuardMs = 0L,
-                    replayPreRoll = !isFollowUp
+                    chimeGuardMs = if (isFollowUp) 0L else 220L,
+                    replayPreRoll = false
                 )
+                val pcm = session.getCapturedPcm()
+                CaptureResult(cands, pcm, usedGrammar = useGrammar)
             } finally {
                 session.close()
             }
         } else {
-            emptyList()
+            CaptureResult(emptyList(), ShortArray(0), usedGrammar = useGrammar)
         }
     }
 
     private fun handleTappedClarification(index: Int) {
         val options = AliaServiceState.state.value.clarificationOptions
         val selected = options.getOrNull(index) ?: return
-        val reply = LocalIntentMatcher.dialClarificationOption(applicationContext, selected)
-        finishClarificationState("Selected \${selected.displayName}", reply, "call_clarified")
+        val reply = LocalIntentMatcher.openClarificationOption(applicationContext, selected)
+        finishClarificationState(
+            "Selected \${selected.displayName}",
+            reply,
+            if (selected.packageName != null) "app_clarified" else "call_clarified"
+        )
     }
 
     private fun cancelPendingClarification() {
-        finishClarificationState("Cancelled", "Call cancelled.", "call_cancelled")
+        val isApp = AliaServiceState.state.value.clarificationOptions.any { !it.packageName.isNullOrBlank() }
+        finishClarificationState(
+            "Cancelled",
+            if (isApp) "Cancelled." else "Call cancelled.",
+            if (isApp) "app_cancelled" else "call_cancelled"
+        )
     }
 
     private fun finishClarificationState(heard: String, reply: String, intentLabel: String) {

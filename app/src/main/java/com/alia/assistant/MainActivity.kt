@@ -603,13 +603,13 @@ private fun AssistantScreen(
                                 color = AliaColors.TextPrimary
                             )
                             Text(
-                                text = "${opt.phoneLabel} · ${opt.maskedNumber}",
+                                text = if (opt.packageName != null) opt.phoneLabel else "${opt.phoneLabel} · ${opt.maskedNumber}",
                                 fontSize = 12.sp,
                                 color = AliaColors.TextSecondary
                             )
                         }
                         Text(
-                            text = "Call",
+                            text = if (opt.packageName != null) "Open" else "Call",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = AliaColors.VioletGlow
@@ -617,7 +617,10 @@ private fun AssistantScreen(
                     }
                 }
                 TextButton(onClick = onCancelClarification) {
-                    Text("Cancel Call", color = AliaColors.TextSecondary)
+                    Text(
+                        if (serviceState.clarificationOptions.any { !it.packageName.isNullOrBlank() }) "Cancel" else "Cancel Call",
+                        color = AliaColors.TextSecondary
+                    )
                 }
             }
         }
@@ -760,7 +763,9 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             "What is 25 plus 17" to "Solves quick everyday math offline",
             "Please call Joseph" to "Uses fuzzy/phonetic matching & asks when uncertain",
             "When I say Chris, I mean Christopher" to "Teaches Alia a local contact nickname",
-            "Can you open WhatsApp for me?" to "Also opens Telegram, Chrome, YouTube, Camera, Messages, Calculator",
+            "Can you open WhatsApp for me?" to "Scans all installed apps with fuzzy/phonetic matching (even 'what's up')",
+            "When I say chats, open WhatsApp" to "Teaches Alia a custom spoken nickname for any app",
+            "Close app" to "Also works with go home, exit, minimize, or close WhatsApp (no extra permission)",
             "Set alarm for 6:30 AM" to "Also understands wake me up at 7 or spoken times"
         )
     }

@@ -22,7 +22,11 @@ export type HandsetTab = 'assistant' | 'commands' | 'voice' | 'settings';
 
 export type WakeSensitivityPreset = 'quiet' | 'balanced' | 'noisy';
 
-export type RecognitionEngineMode = 'vosk_grammar' | 'vosk_open' | 'android_on_device';
+export type RecognitionEngineMode =
+  | 'auto_offline'
+  | 'vosk_grammar'
+  | 'vosk_open'
+  | 'android_on_device';
 
 export type BatteryStepKey =
   | 'batteryOptimizationUnrestricted'
@@ -47,12 +51,24 @@ export interface ContactAlias {
   targetName: string;
 }
 
+export interface AppAlias {
+  spokenAlias: string;
+  targetAppName: string;
+  packageName?: string;
+}
+
+export interface InstalledAppEntry {
+  packageName: string;
+  displayName: string;
+}
+
 export interface ClarificationOption {
   id: string;
   displayName: string;
   phoneLabel: string;
   maskedNumber: string;
   rawNumber: string;
+  packageName?: string;
 }
 
 export interface AlarmRecord {
@@ -82,7 +98,10 @@ export interface InteractionEntry {
     | 'call'
     | 'call_clarification'
     | 'teach_alias'
+    | 'teach_app_alias'
     | 'open_app'
+    | 'app_clarification'
+    | 'close_app'
     | 'set_alarm'
     | 'permission_required'
     | 'unknown';

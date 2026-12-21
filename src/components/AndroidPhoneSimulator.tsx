@@ -28,6 +28,7 @@ import {
 } from 'lucide-react';
 import {
   AlarmRecord,
+  AppAlias,
   BatteryChecklistState,
   BatteryStepKey,
   ClarificationOption,
@@ -54,6 +55,7 @@ interface AndroidPhoneSimulatorProps {
   sensitivityPreset: WakeSensitivityPreset;
   engineMode: RecognitionEngineMode;
   aliases: ContactAlias[];
+  appAliases: AppAlias[];
   clarificationPrompt: string;
   clarificationOptions: ClarificationOption[];
   wakeHits: number;
@@ -73,6 +75,8 @@ interface AndroidPhoneSimulatorProps {
   onChangeEngineMode: (mode: RecognitionEngineMode) => void;
   onSaveAlias: (spokenAlias: string, targetName: string) => void;
   onRemoveAlias: (spokenAlias: string) => void;
+  onSaveAppAlias: (spokenAlias: string, targetAppName: string) => void;
+  onRemoveAppAlias: (spokenAlias: string) => void;
   onSwipeAwayNotification: () => void;
   onResumeService: () => void;
   onToggleScreenLock: () => void;
@@ -83,12 +87,14 @@ interface AndroidPhoneSimulatorProps {
 }
 
 const QUICK_PHRASES = [
+  'Open what\'s up',
+  'Close app',
+  'When I say chats, open WhatsApp',
   'Alia, could you switch on my flashlight?',
   'Please call Joseph',
   'When I say Chris, I mean Christopher',
   'Call Chris',
   'How much battery do I have left?',
-  'Can you open WhatsApp for me?',
   'Set timer for 5 minutes',
   'Lights off',
 ];
@@ -100,7 +106,14 @@ const PRESET_INFO: Record<WakeSensitivityPreset, { label: string; threshold: str
 };
 
 const ENGINE_INFO: Record<RecognitionEngineMode, { label: string; note: string }> = {
-  vosk_grammar: { label: 'Vosk Grammar + Fallback', note: 'Best offline command accuracy' },
+  auto_offline: {
+    label: 'Auto Offline (On-Device → Vosk)',
+    note: 'Android 12+ on-device, else Vosk + Open Retry',
+  },
+  vosk_grammar: {
+    label: 'Vosk Grammar + Open Retry',
+    note: 'Commands, apps & contacts + PCM retry',
+  },
   vosk_open: { label: 'Vosk Open Vocabulary', note: 'Free-form small English model' },
   android_on_device: { label: 'Android On-Device (API 31+)', note: 'Local system engine when available' },
 };
@@ -118,6 +131,7 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
   sensitivityPreset,
   engineMode,
   aliases,
+  appAliases,
   clarificationPrompt,
   clarificationOptions,
   wakeHits,
@@ -137,6 +151,8 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
   onChangeEngineMode,
   onSaveAlias,
   onRemoveAlias,
+  onSaveAppAlias,
+  onRemoveAppAlias,
   onSwipeAwayNotification,
   onResumeService,
   onToggleScreenLock,
@@ -150,6 +166,8 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
   const [customPhrase, setCustomPhrase] = useState('');
   const [aliasInput, setAliasInput] = useState('');
   const [targetInput, setTargetInput] = useState('');
+  const [appAliasInput, setAppAliasInput] = useState('');
+  const [appTargetInput, setAppTargetInput] = useState('');
   const [settingsSheet, setSettingsSheet] = useState<{
     step: BatteryStepKey;
     title: string;
@@ -180,6 +198,14 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
     onSaveAlias(aliasInput.trim(), targetInput.trim());
     setAliasInput('');
     setTargetInput('');
+  };
+
+  const handleAddAppAlias = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!appAliasInput.trim() || !appTargetInput.trim()) return;
+    onSaveAppAlias(appAliasInput.trim(), appTargetInput.trim());
+    setAppAliasInput('');
+    setAppTargetInput('');
   };
 
   const statusLine = !permissions.recordAudio
@@ -428,11 +454,13 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                                   {opt.displayName}
                                 </p>
                                 <p className="text-[11px] text-[#A69CC4]">
-                                  {opt.phoneLabel} · {opt.maskedNumber}
+                                  {opt.packageName
+                                    ? opt.phoneLabel
+                                    : `${opt.phoneLabel} · ${opt.maskedNumber}`}
                                 </p>
                               </div>
                               <span className="text-[11px] font-semibold text-violet-300">
-                                Call
+                                {opt.packageName ? 'Open' : 'Call'}
                               </span>
                             </button>
                           ))}
@@ -442,7 +470,9 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                           onClick={onCancelClarification}
                           className="text-[11px] text-[#A69CC4] hover:text-white"
                         >
-                          Cancel Call
+                          {clarificationOptions.some((o) => Boolean(o.packageName))
+                            ? 'Cancel'
+                            : 'Cancel Call'}
                         </button>
                       </div>
                     )}
@@ -762,6 +792,58 @@ export const AndroidPhoneSimulator: React.FC<AndroidPhoneSimulatorProps> = ({
                                 type="button"
                                 onClick={() => onRemoveAlias(a.spokenAlias)}
                                 aria-label={`Remove alias ${a.spokenAlias}`}
+                                className="text-[#A69CC4] hover:text-rose-400"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Local App Nicknames */}
+                    <div className="space-y-2 rounded-2xl border border-[#261D40] bg-[#171128] p-3.5">
+                      <p className="text-xs font-semibold text-[#F3F0FF]">
+                        Local App Nicknames
+                      </p>
+                      <form onSubmit={handleAddAppAlias} className="grid grid-cols-2 gap-1.5">
+                        <input
+                          type="text"
+                          value={appAliasInput}
+                          onChange={(e) => setAppAliasInput(e.target.value)}
+                          placeholder="When I say (chats)"
+                          className="rounded-lg border border-[#261D40] bg-[#0E091A] px-2.5 py-1.5 text-[11px] text-[#F3F0FF] placeholder-[#7B6F9C] focus:border-violet-500 focus:outline-none"
+                        />
+                        <input
+                          type="text"
+                          value={appTargetInput}
+                          onChange={(e) => setAppTargetInput(e.target.value)}
+                          placeholder="App (WhatsApp)"
+                          className="rounded-lg border border-[#261D40] bg-[#0E091A] px-2.5 py-1.5 text-[11px] text-[#F3F0FF] placeholder-[#7B6F9C] focus:border-violet-500 focus:outline-none"
+                        />
+                        <button
+                          type="submit"
+                          className="col-span-2 inline-flex items-center justify-center gap-1 rounded-lg bg-violet-600 px-3 py-1.5 text-[11px] font-semibold text-white hover:bg-violet-500"
+                        >
+                          <Plus className="h-3.5 w-3.5" />
+                          Save App Nickname
+                        </button>
+                      </form>
+                      {appAliases.length > 0 && (
+                        <div className="space-y-1 pt-1">
+                          {appAliases.map((a) => (
+                            <div
+                              key={a.spokenAlias}
+                              className="flex items-center justify-between rounded-lg bg-[#0E091A] px-2.5 py-1.5 text-[11px]"
+                            >
+                              <span className="text-[#D6CEEE]">
+                                &ldquo;{a.spokenAlias}&rdquo; &rarr; {a.targetAppName}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onRemoveAppAlias(a.spokenAlias)}
+                                aria-label={`Remove app alias ${a.spokenAlias}`}
                                 className="text-[#A69CC4] hover:text-rose-400"
                               >
                                 <Trash2 className="h-3.5 w-3.5" />

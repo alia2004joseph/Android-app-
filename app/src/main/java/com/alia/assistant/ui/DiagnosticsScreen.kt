@@ -43,6 +43,9 @@ fun DiagnosticsScreen(
     var aliases by remember { mutableStateOf(AliaSettingsStore.getAliases(context)) }
     var newAliasInput by remember { mutableStateOf("") }
     var newTargetInput by remember { mutableStateOf("") }
+    var appAliases by remember { mutableStateOf(AliaSettingsStore.getAppAliases(context)) }
+    var newAppAliasInput by remember { mutableStateOf("") }
+    var newAppTargetInput by remember { mutableStateOf("") }
 
     val onDeviceAvailable = remember { AndroidOnDeviceSpeechEngine().isAvailable(context) }
 
@@ -324,6 +327,81 @@ fun DiagnosticsScreen(
                             Icon(
                                 Icons.Rounded.Delete,
                                 contentDescription = "Remove alias",
+                                tint = AliaColors.TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5b. Local App Nicknames / Spoken Shortcuts
+        DiagnosticCard(title = "App Nicknames & Shortcuts") {
+            Text(
+                text = "Map misheard or custom names to any app (or say: \"When I say chats, open WhatsApp\").",
+                fontSize = 12.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = newAppAliasInput,
+                    onValueChange = { newAppAliasInput = it },
+                    label = { Text("When I say", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = newAppTargetInput,
+                    onValueChange = { newAppTargetInput = it },
+                    label = { Text("App name", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Button(
+                onClick = {
+                    if (newAppAliasInput.isNotBlank() && newAppTargetInput.isNotBlank()) {
+                        AliaSettingsStore.saveAppAlias(context, newAppAliasInput, newAppTargetInput)
+                        appAliases = AliaSettingsStore.getAppAliases(context)
+                        newAppAliasInput = ""
+                        newAppTargetInput = ""
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Save App Nickname")
+            }
+
+            if (appAliases.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                appAliases.forEach { item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "\"${item.spokenAlias}\" → ${item.targetAppName}",
+                            fontSize = 13.sp,
+                            color = AliaColors.TextPrimary
+                        )
+                        IconButton(onClick = {
+                            AliaSettingsStore.removeAppAlias(context, item.spokenAlias)
+                            appAliases = AliaSettingsStore.getAppAliases(context)
+                        }) {
+                            Icon(
+                                Icons.Rounded.Delete,
+                                contentDescription = "Remove app alias",
                                 tint = AliaColors.TextSecondary,
                                 modifier = Modifier.size(18.dp)
                             )

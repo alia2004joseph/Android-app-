@@ -30,10 +30,15 @@ enum class RecognitionEngineMode(
     val label: String,
     val description: String
 ) {
+    AUTO_OFFLINE(
+        "auto_offline",
+        "Auto Offline (On-Device → Vosk)",
+        "Uses Android On-Device (API 31+) when available, else Vosk Grammar + Open Retry"
+    ),
     VOSK_GRAMMAR(
         "vosk_grammar",
-        "Vosk Offline (Grammar + Fallback)",
-        "Constrains decoding to everyday commands & contacts for higher accuracy"
+        "Vosk Offline (Grammar + Open Retry)",
+        "Constrains decoding to commands, apps & contacts; retries open vocab on misses"
     ),
     VOSK_OPEN(
         "vosk_open",
@@ -48,13 +53,19 @@ enum class RecognitionEngineMode(
 
     companion object {
         fun fromId(id: String?): RecognitionEngineMode =
-            entries.firstOrNull { it.id == id } ?: VOSK_GRAMMAR
+            entries.firstOrNull { it.id == id } ?: AUTO_OFFLINE
     }
 }
 
 data class ContactAlias(
     val spokenAlias: String,
     val targetContactName: String
+)
+
+data class AppAlias(
+    val spokenAlias: String,
+    val targetAppName: String,
+    val packageName: String = ""
 )
 
 object AliaSettingsStore {
@@ -64,6 +75,7 @@ object AliaSettingsStore {
     private const val KEY_ENGINE_MODE = "recognition_engine_mode"
     private const val KEY_TEXT_DEBUG_LOG = "text_debug_logging_enabled"
     private const val KEY_CONTACT_ALIASES = "contact_aliases_json"
+    private const val KEY_APP_ALIASES = "app_aliases_json"
     private const val KEY_STOPPED_BY_SWIPE = "stopped_by_notification_swipe"
     private const val DEBUG_LOG_FILE = "alia_voice_debug.txt"
     private const val MAX_LOG_BYTES = 64 * 1024L
@@ -98,7 +110,7 @@ object AliaSettingsStore {
     }
 
     fun getEngineMode(context: Context): RecognitionEngineMode =
-        RecognitionEngineMode.fromId(prefs(context).getString(KEY_ENGINE_MODE, RecognitionEngineMode.VOSK_GRAMMAR.id))
+        RecognitionEngineMode.fromId(prefs(context).getString(KEY_ENGINE_MODE, RecognitionEngineMode.AUTO_OFFLINE.id))
 
     fun setEngineMode(context: Context, mode: RecognitionEngineMode) {
         prefs(context).edit().putString(KEY_ENGINE_MODE, mode.id).apply()
@@ -170,6 +182,68 @@ object AliaSettingsStore {
             )
         }
         prefs(context).edit().putString(KEY_CONTACT_ALIASES, arr.toString()).apply()
+    }
+
+    fun getAppAliases(context: Context): List<AppAlias> {
+        val raw = prefs(context).getString(KEY_APP_ALIASES, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val alias = obj.optString("alias").trim()
+                    val target = obj.optString("target").trim()
+                    val pkg = obj.optString("packageName").trim()
+                    if (alias.isNotEmpty() && target.isNotEmpty()) {
+                        add(AppAlias(alias, target, pkg))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveAppAlias(
+        context: Context,
+        spokenAlias: String,
+        targetAppName: String,
+        packageName: String = ""
+    ) {
+        val cleanAlias = spokenAlias.trim()
+        val cleanTarget = targetAppName.trim()
+        if (cleanAlias.isEmpty() || cleanTarget.isEmpty()) return
+
+        val updated = getAppAliases(context)
+            .filterNot { it.spokenAlias.equals(cleanAlias, ignoreCase = true) }
+            .toMutableList()
+        updated.add(AppAlias(cleanAlias, cleanTarget, packageName.trim()))
+
+        val arr = JSONArray()
+        for (item in updated) {
+            arr.put(
+                JSONObject().apply {
+                    put("alias", item.spokenAlias)
+                    put("target", item.targetAppName)
+                    put("packageName", item.packageName)
+                }
+            )
+        }
+        prefs(context).edit().putString(KEY_APP_ALIASES, arr.toString()).apply()
+    }
+
+    fun removeAppAlias(context: Context, spokenAlias: String) {
+        val updated = getAppAliases(context)
+            .filterNot { it.spokenAlias.equals(spokenAlias.trim(), ignoreCase = true) }
+        val arr = JSONArray()
+        for (item in updated) {
+            arr.put(
+                JSONObject().apply {
+                    put("alias", item.spokenAlias)
+                    put("target", item.targetAppName)
+                    put("packageName", item.packageName)
+                }
+            )
+        }
+        prefs(context).edit().putString(KEY_APP_ALIASES, arr.toString()).apply()
     }
 
     /**

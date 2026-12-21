@@ -16,24 +16,46 @@ class LocalIntentMatcherTest {
 
         val i3 = LocalIntentMatcher.parseIntent("Hey Alia turn off the torch")
         assertEquals(ParsedIntent.Flashlight(false), i3)
+
+        val i4 = LocalIntentMatcher.parseIntent("close the light")
+        assertEquals(ParsedIntent.Flashlight(false), i4)
+    }
+
+    @Test
+    fun closeAppAndGoHomeDoNotCollideWithFlashlight() {
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("close app"))
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("close this app"))
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("close WhatsApp"))
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("go home"))
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("minimize"))
     }
 
     @Test
     fun naturalBatteryAndAppVariationsWork() {
         assertTrue(LocalIntentMatcher.parseIntent("How much battery do I have left?") is ParsedIntent.Battery)
         val app = LocalIntentMatcher.parseIntent("Can you open WhatsApp for me?")
-        assertTrue(app is ParsedIntent.OpenApp && app.target == AppTarget.WHATSAPP)
+        assertTrue(app is ParsedIntent.OpenAppQuery && app.query.equals("WhatsApp", ignoreCase = true))
+        val misheard = LocalIntentMatcher.parseIntent("open what's up")
+        assertTrue(misheard is ParsedIntent.OpenAppQuery && misheard.query.equals("what's up", ignoreCase = true))
+        val bare = LocalIntentMatcher.parseIntent("what's up")
+        assertTrue(bare is ParsedIntent.OpenAppQuery)
         val tg = LocalIntentMatcher.parseIntent("Please open Telegram")
-        assertTrue(tg is ParsedIntent.OpenApp && tg.target == AppTarget.TELEGRAM)
+        assertTrue(tg is ParsedIntent.OpenAppQuery && tg.query.equals("Telegram", ignoreCase = true))
     }
 
     @Test
-    fun aliasTeachingExtractsSpokenAndTargetNames() {
+    fun aliasTeachingExtractsContactAndAppAliases() {
         val res = LocalIntentMatcher.parseIntent("When I say Chris, I mean Christopher")
         assertTrue(res is ParsedIntent.TeachAlias)
         val alias = res as ParsedIntent.TeachAlias
         assertEquals("Chris", alias.spokenAlias)
         assertEquals("Christopher", alias.targetName)
+
+        val appRes = LocalIntentMatcher.parseIntent("When I say chats, open WhatsApp")
+        assertTrue(appRes is ParsedIntent.TeachAppAlias)
+        val appAlias = appRes as ParsedIntent.TeachAppAlias
+        assertEquals("chats", appAlias.spokenAlias)
+        assertEquals("WhatsApp", appAlias.targetAppName)
     }
 
     @Test

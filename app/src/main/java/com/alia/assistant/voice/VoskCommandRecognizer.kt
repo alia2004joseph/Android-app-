@@ -80,11 +80,38 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
         CommandSession(recognizer, onPartialText)
     }
 
+    suspend fun decodePcmOpenVocab(pcm: ShortArray): List<RecognitionCandidate> = withContext(Dispatchers.IO) {
+        if (pcm.isEmpty()) return@withContext emptyList()
+        val model = ensureModelLoaded() ?: return@withContext emptyList()
+        val recognizer = runCatching {
+            Recognizer(model, 16000.0f).apply {
+                runCatching { setMaxAlternatives(5) }
+            }
+        }.getOrNull() ?: return@withContext emptyList()
+
+        val retrySession = CommandSession(recognizer) {}
+        try {
+            var offset = 0
+            val sliceSize = 800
+            while (offset < pcm.size) {
+                val len = minOf(sliceSize, pcm.size - offset)
+                val slice = pcm.copyOfRange(offset, offset + len)
+                retrySession.acceptAudio(slice, slice.size, recordPcm = false)
+                offset += len
+            }
+            runCatching { retrySession.finishAndGetCandidates() }.getOrDefault(emptyList())
+        } finally {
+            retrySession.close()
+        }
+    }
+
     inner class CommandSession(
         private val recognizer: Recognizer,
         private val onPartialText: (String) -> Unit
     ) {
         private val segmentAltSets = mutableListOf<List<RecognitionCandidate>>()
+        private val capturedChunks = mutableListOf<ShortArray>()
+        private var capturedSamplesTotal = 0
         private var lastPartial: String = ""
         private var lastCombinedText: String = ""
         private var lastSpeechActivityMs: Long = 0L
@@ -92,8 +119,24 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
         @Volatile
         private var closed = false
 
-        fun acceptAudio(samples: ShortArray, len: Int) {
+        fun getCapturedPcm(): ShortArray {
+            if (capturedSamplesTotal <= 0) return ShortArray(0)
+            val out = ShortArray(capturedSamplesTotal)
+            var pos = 0
+            for (chunk in capturedChunks) {
+                System.arraycopy(chunk, 0, out, pos, chunk.size)
+                pos += chunk.size
+            }
+            return out
+        }
+
+        fun acceptAudio(samples: ShortArray, len: Int, recordPcm: Boolean = true) {
             if (closed || len <= 0) return
+            if (recordPcm && capturedSamplesTotal < MAX_CAPTURED_SAMPLES) {
+                val copyLen = minOf(len, MAX_CAPTURED_SAMPLES - capturedSamplesTotal)
+                capturedChunks.add(samples.copyOf(copyLen))
+                capturedSamplesTotal += copyLen
+            }
             val isSegmentEnd = recognizer.acceptWaveForm(samples, len)
             val now = System.currentTimeMillis()
             if (isSegmentEnd) {
@@ -289,7 +332,11 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
             "yes", "no", "cancel", "stop", "first one", "second one", "third one",
             "mobile", "work", "home", "other",
             "open", "launch", "start", "take a photo", "selfie",
-            "whatsapp", "youtube", "telegram", "chrome", "camera", "messages", "sms",
+            "close", "close app", "close this app", "exit", "exit app", "minimize", "go home", "home screen",
+            "whatsapp", "what's up", "what app", "whats app", "what stop", "watts app",
+            "youtube", "you tube", "telegram", "tele gram", "tiktok", "tick tock", "tik tok",
+            "facebook", "face book", "instagram", "insta gram", "chats",
+            "chrome", "camera", "messages", "sms",
             "calculator", "gallery", "photos", "music", "clock", "settings", "wifi", "bluetooth", "dialer",
             "what is", "plus", "minus", "times", "multiplied by", "divided by", "over",
             "hi", "hello", "good morning", "good afternoon", "good evening", "how are you", "thank you", "help",
@@ -301,7 +348,7 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
         )
         phrases.addAll(baseGrammarWords)
 
-        // Inject locally saved nickname aliases
+        // Inject locally saved contact nickname aliases
         for (alias in AliaSettingsStore.getAliases(context)) {
             alias.spokenAlias.lowercase(Locale.US).split(Regex("\\s+")).forEach { tok ->
                 val clean = tok.replace(Regex("[^a-z']"), "")
@@ -311,6 +358,23 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
                 val clean = tok.replace(Regex("[^a-z']"), "")
                 if (clean.length >= 2) phrases.add(clean)
             }
+        }
+
+        // Inject locally saved app nickname aliases
+        for (appAlias in AliaSettingsStore.getAppAliases(context)) {
+            appAlias.spokenAlias.lowercase(Locale.US).split(Regex("\\s+")).forEach { tok ->
+                val clean = tok.replace(Regex("[^a-z']"), "")
+                if (clean.length >= 2) phrases.add(clean)
+            }
+            appAlias.targetAppName.lowercase(Locale.US).split(Regex("\\s+")).forEach { tok ->
+                val clean = tok.replace(Regex("[^a-z']"), "")
+                if (clean.length >= 2) phrases.add(clean)
+            }
+        }
+
+        // Inject cached launchable installed app name tokens discovered via <queries>
+        for (token in com.alia.assistant.intent.InstalledAppResolver.getCachedGrammarTokens(context, maxTokens = 160)) {
+            phrases.add(token)
         }
 
         // Inject local device contact tokens ONLY when READ_CONTACTS is already granted (zero network)
@@ -354,10 +418,11 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
         private const val SILENCE_GRACE_MS = 1100L
         private const val UNFINISHED_GRACE_MS = 2100L
         private const val MAX_SILENT_SAFETY_MS = 10_000L
+        private const val MAX_CAPTURED_SAMPLES = 160_000
         private const val MIN_CONFIDENCE_THRESHOLD = 0.20f
 
         private val TRAILING_INCOMPLETE_ENDINGS = listOf(
-            "call", "dial", "phone", "ring", "open", "launch",
+            "call", "dial", "phone", "ring", "open", "launch", "start", "close",
             "set timer", "timer for", "set alarm", "alarm for", "wake me up at",
             "for", "at", "to", "i mean", "plus", "minus", "times", "divided by"
         )

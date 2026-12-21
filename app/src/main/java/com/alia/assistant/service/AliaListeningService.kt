@@ -62,7 +62,7 @@ object AliaServiceState {
         val wakeDetectionCount: Int = 0,
         val lastWakeKeyword: String = "",
         val effectiveThreshold: Float = 0.15f,
-        val activeEngineName: String = RecognitionEngineMode.VOSK_GRAMMAR.label,
+        val activeEngineName: String = RecognitionEngineMode.AUTO_OFFLINE.label,
         val lastCandidates: List<RecognitionCandidate> = emptyList(),
         val selectedIntentLabel: String = "",
         val clarificationPrompt: String = "",
@@ -237,6 +237,12 @@ class AliaListeningService : Service() {
     private fun resolveActiveEngineDisplayName(): String {
         val mode = AliaSettingsStore.getEngineMode(applicationContext)
         return when (mode) {
+            RecognitionEngineMode.AUTO_OFFLINE ->
+                if (androidOnDeviceEngine.isAvailable(applicationContext)) {
+                    "${androidOnDeviceEngine.displayName} (Auto)"
+                } else {
+                    "Vosk Offline (Auto Grammar)"
+                }
             RecognitionEngineMode.ANDROID_ON_DEVICE ->
                 if (androidOnDeviceEngine.isAvailable(applicationContext)) {
                     androidOnDeviceEngine.displayName
@@ -306,7 +312,18 @@ class AliaListeningService : Service() {
             }
             updateNotificationText("Alia is listening...")
 
-            val candidates = captureOnceWithSelectedEngine(mode, isFollowUp = false)
+            val capture = captureOnceWithSelectedEngine(mode, isFollowUp = false)
+            var candidates = capture.candidates
+            var usedEngineLabel = engineLabel
+
+            // Automatic open-vocabulary PCM retry when grammar decoding yields nothing
+            if (capture.usedGrammar && candidates.isEmpty() && capture.capturedPcm.isNotEmpty()) {
+                val retryCands = voskRecognizer.decodePcmOpenVocab(capture.capturedPcm)
+                if (retryCands.isNotEmpty()) {
+                    candidates = retryCands
+                    usedEngineLabel = "$engineLabel (Open Retry)"
+                }
+            }
 
             if (candidates.isEmpty()) {
                 wakeWordEngine.clearCommandPending()
@@ -315,11 +332,12 @@ class AliaListeningService : Service() {
                     it.copy(
                         lastHeardText = "No command heard",
                         lastResponseText = fallbackMsg,
+                        activeEngineName = usedEngineLabel,
                         lastCandidates = emptyList(),
                         selectedIntentLabel = "none"
                     )
                 }
-                AliaSettingsStore.appendDebugLog(applicationContext, "WAKE=$keywordLabel ENGINE=$engineLabel -> (no speech)")
+                AliaSettingsStore.appendDebugLog(applicationContext, "WAKE=$keywordLabel ENGINE=$usedEngineLabel -> (no speech)")
                 siriOverlay.showResult("No command heard", fallbackMsg)
                 returnToWakeListening()
                 return@launch
@@ -332,14 +350,37 @@ class AliaListeningService : Service() {
                 )
             }
 
-            val report = LocalIntentMatcher.executeBestMatchDetailed(applicationContext, candidates)
+            var report = LocalIntentMatcher.executeBestMatchDetailed(applicationContext, candidates)
+
+            // If grammar decoding produced an unmatched phrase (e.g. OOV app name), re-decode buffered PCM open-vocab
+            if (capture.usedGrammar && !report.matchedAction && capture.capturedPcm.isNotEmpty()) {
+                val retryCands = voskRecognizer.decodePcmOpenVocab(capture.capturedPcm)
+                val existingTexts = candidates.map { it.text.lowercase() }.toSet()
+                val fresh = retryCands.filter { it.text.lowercase() !in existingTexts }
+                if (fresh.isNotEmpty()) {
+                    val retryReport = LocalIntentMatcher.executeBestMatchDetailed(applicationContext, fresh)
+                    usedEngineLabel = "$engineLabel (Open Retry)"
+                    candidates = (candidates + fresh).take(10)
+                    if (retryReport.matchedAction) {
+                        report = retryReport
+                    }
+                }
+            }
+
             val latencyMs = System.currentTimeMillis() - startedMs
+            AliaServiceState.updateState {
+                it.copy(
+                    activeEngineName = usedEngineLabel,
+                    lastCandidates = candidates
+                )
+            }
             AliaSettingsStore.appendDebugLog(
                 applicationContext,
-                "WAKE=$keywordLabel ENGINE=$engineLabel (${latencyMs}ms) HEARD='${report.heardText}' INTENT=${report.intentLabel} ALTS=${candidates.joinToString(" | ") { it.text }}"
+                "WAKE=$keywordLabel ENGINE=$usedEngineLabel (${latencyMs}ms) HEARD='${report.heardText}' INTENT=${report.intentLabel} ALTS=${candidates.joinToString(" | ") { it.text }}"
             )
 
             if (report.clarificationOptions.isNotEmpty()) {
+                val isAppClarification = report.clarificationOptions.any { !it.packageName.isNullOrBlank() }
                 AliaServiceState.updateState {
                     it.copy(
                         phase = ListeningPhase.NEEDS_CLARIFICATION,
@@ -356,20 +397,28 @@ class AliaListeningService : Service() {
 
                 // Listen once for hands-free voice clarification if user hasn't tapped already
                 if (AliaServiceState.state.value.clarificationOptions.isNotEmpty()) {
-                    val followUp = captureOnceWithSelectedEngine(mode, isFollowUp = true)
+                    val followUp = captureOnceWithSelectedEngine(mode, isFollowUp = true).candidates
                     val activeOptions = AliaServiceState.state.value.clarificationOptions
                     if (followUp.isNotEmpty() && activeOptions.isNotEmpty()) {
                         var handled = false
                         for (cand in followUp) {
                             when (val sel = LocalIntentMatcher.resolveClarificationReply(cand.text, activeOptions)) {
                                 is LocalIntentMatcher.ClarificationSelection.Selected -> {
-                                    val dialReply = LocalIntentMatcher.dialClarificationOption(applicationContext, sel.option)
-                                    finishClarificationState(cand.text, dialReply, "call_clarified")
+                                    val reply = LocalIntentMatcher.openClarificationOption(applicationContext, sel.option)
+                                    finishClarificationState(
+                                        cand.text,
+                                        reply,
+                                        if (sel.option.packageName != null) "app_clarified" else "call_clarified"
+                                    )
                                     handled = true
                                     break
                                 }
                                 is LocalIntentMatcher.ClarificationSelection.Cancelled -> {
-                                    finishClarificationState(cand.text, "Call cancelled.", "call_cancelled")
+                                    finishClarificationState(
+                                        cand.text,
+                                        if (isAppClarification) "Cancelled." else "Call cancelled.",
+                                        if (isAppClarification) "app_cancelled" else "call_cancelled"
+                                    )
                                     handled = true
                                     break
                                 }
@@ -378,7 +427,13 @@ class AliaListeningService : Service() {
                         }
                         if (!handled) {
                             AliaServiceState.updateState {
-                                it.copy(lastResponseText = "Tap a contact below to call, or say cancel.")
+                                it.copy(
+                                    lastResponseText = if (isAppClarification) {
+                                        "Tap an app below to open, or say cancel."
+                                    } else {
+                                        "Tap a contact below to call, or say cancel."
+                                    }
+                                )
                             }
                         }
                     }
@@ -401,11 +456,17 @@ class AliaListeningService : Service() {
         }
     }
 
+    private data class CaptureResult(
+        val candidates: List<RecognitionCandidate>,
+        val capturedPcm: ShortArray,
+        val usedGrammar: Boolean
+    )
+
     private suspend fun captureOnceWithSelectedEngine(
         mode: RecognitionEngineMode,
         isFollowUp: Boolean
-    ): List<RecognitionCandidate> {
-        val useOnDeviceSystem = mode == RecognitionEngineMode.ANDROID_ON_DEVICE &&
+    ): CaptureResult {
+        val useOnDeviceSystem = (mode == RecognitionEngineMode.ANDROID_ON_DEVICE || mode == RecognitionEngineMode.AUTO_OFFLINE) &&
             androidOnDeviceEngine.isAvailable(applicationContext)
 
         if (useOnDeviceSystem) {
@@ -413,6 +474,7 @@ class AliaListeningService : Service() {
             wakeWordEngine.stop()
             if (!isFollowUp) {
                 wakeFeedbackHelper.playWakeChimeAndVibrate()
+                delay(220L)
             }
             siriOverlay.showListening(partialText = if (isFollowUp) "Say name, number, or cancel..." else "Say a command...")
             val outcome = androidOnDeviceEngine.recognizeOnce(
@@ -424,10 +486,9 @@ class AliaListeningService : Service() {
                     }
                 }
             )
-            return outcome.candidates
+            return CaptureResult(outcome.candidates, ShortArray(0), usedGrammar = false)
         }
 
-        // Pre-create Vosk session BEFORE chime/overlay so PcmPreRollBuffer replays every syllable cleanly
         val useGrammar = mode != RecognitionEngineMode.VOSK_OPEN
         val session = voskRecognizer.createSession(useGrammar = useGrammar) { partial ->
             serviceScope.launch {
@@ -443,28 +504,40 @@ class AliaListeningService : Service() {
 
         return if (session != null) {
             try {
-                wakeWordEngine.captureCommandWithOpenMic(
+                // 220 ms chime guard + skip stale pre-roll prevents the 90 ms wake chime from polluting Vosk
+                val cands = wakeWordEngine.captureCommandWithOpenMic(
                     session = session,
-                    chimeGuardMs = 0L,
-                    replayPreRoll = !isFollowUp
+                    chimeGuardMs = if (isFollowUp) 0L else 220L,
+                    replayPreRoll = false
                 )
+                val pcm = session.getCapturedPcm()
+                CaptureResult(cands, pcm, usedGrammar = useGrammar)
             } finally {
                 session.close()
             }
         } else {
-            emptyList()
+            CaptureResult(emptyList(), ShortArray(0), usedGrammar = useGrammar)
         }
     }
 
     private fun handleTappedClarification(index: Int) {
         val options = AliaServiceState.state.value.clarificationOptions
         val selected = options.getOrNull(index) ?: return
-        val reply = LocalIntentMatcher.dialClarificationOption(applicationContext, selected)
-        finishClarificationState("Selected ${selected.displayName}", reply, "call_clarified")
+        val reply = LocalIntentMatcher.openClarificationOption(applicationContext, selected)
+        finishClarificationState(
+            "Selected ${selected.displayName}",
+            reply,
+            if (selected.packageName != null) "app_clarified" else "call_clarified"
+        )
     }
 
     private fun cancelPendingClarification() {
-        finishClarificationState("Cancelled", "Call cancelled.", "call_cancelled")
+        val isApp = AliaServiceState.state.value.clarificationOptions.any { !it.packageName.isNullOrBlank() }
+        finishClarificationState(
+            "Cancelled",
+            if (isApp) "Cancelled." else "Call cancelled.",
+            if (isApp) "app_cancelled" else "call_cancelled"
+        )
     }
 
     private fun finishClarificationState(heard: String, reply: String, intentLabel: String) {

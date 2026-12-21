@@ -20,13 +20,19 @@
    - Keeps both `"Hey Alia"` and solo `"Alia"`, while removing noisy loose entries (`HEY LIA`, `HEY LEA`, `ELIA`).
    - Supports **Quiet Room (0.12)**, **Balanced (0.15)**, **Noisy Space (0.21)** presets and custom threshold calibration in **Voice & Diagnostics**.
 3. **Offline Engine Abstraction (`CommandRecognitionEngine`)**:
-   - **Vosk Offline (Grammar + Smart Fallback)**: Constrains decoding to Alia's everyday command vocabulary plus granted local contact names & `[unk]`, waits `1100ms` across pauses (extending to `2100ms` on unfinished phrases like *"set timer for"* or *"call"*), and ranks N-best hypotheses.
+   - **Auto Offline (Default)**: Uses Android 12+ `createOnDeviceSpeechRecognizer()` when `SpeechRecognizer.isOnDeviceRecognitionAvailable()` is true (strictly on-device, zero cloud fallback); otherwise uses Vosk Grammar with automatic open-vocabulary retry.
+   - **Vosk Offline (Grammar + Open Retry)**: Constrains decoding to Alia's everyday commands, local contact names, installed app names, custom nicknames & `[unk]`, waits `1100ms` across pauses (extending to `2100ms` on unfinished phrases), and guards `220ms` past the wake chime. If grammar decoding misses or returns an unmatched intent, Alia automatically re-decodes the buffered in-RAM utterance PCM with open-vocabulary Vosk—no need to repeat yourself.
    - **Vosk Offline (Open Vocabulary)**: Full small English model decoding without grammar constraints.
    - **Android On-Device (API 31+)**: Strictly checks `SpeechRecognizer.isOnDeviceRecognitionAvailable()` and uses `createOnDeviceSpeechRecognizer()`; never falls back to cloud speech.
-4. **Local Contact Resolver & Aliases (`ContactResolver`)**:
+4. **Dynamic Installed App Discovery & Close-App (`InstalledAppResolver`)**:
+   - Uses a policy-safe `<queries>` `MAIN` + `LAUNCHER` intent (no `QUERY_ALL_PACKAGES` permission) to discover launchable apps locally and cache them in memory.
+   - Ranks spoken names with custom local app nicknames, built-in phonetic mishearing aliases (e.g., *"what's up"* / *"what app"* → **WhatsApp**), token overlap, Levenshtein/Jaro-Winkler similarity, and phonetic keys.
+   - Supports *"close app"*, *"exit"*, *"minimize"*, and *"go home"* via `ACTION_MAIN` + `CATEGORY_HOME` with zero extra permissions.
+5. **Local Contact Resolver & Nicknames (`ContactResolver`)**:
    - Aggregates multiple phone numbers per contact identity.
    - Ranks across saved aliases (*"When I say Chris, I mean Christopher"*), exact/prefix/token matches, edit distance, and phonetic similarity.
    - Automatically dials only clear high-confidence single-number matches; asks for clarification or number choice when ambiguous.
+   - Supports local app nicknames (*"When I say chats, open WhatsApp"*) stored strictly on-device in `SharedPreferences`.
 
 ## Optional Accent Experiment: Indian-English Vosk Model
 `vosk-model-small-en-in-0.4` (~36 MB, Apache 2.0) exists on Alpha Cephei and can be tested for Ugandan/Commonwealth English vowels if desired. To test it without modifying the default `en-us` build:
@@ -38,7 +44,8 @@
 Run these repeatable checks on the physical Android phone:
 1. Quiet room vs noisy room wake test (`"Hey Alia"` and solo `"Alia"`, 10 attempts each at 0.3m and 1.5m).
 2. Rapid command without pausing: `"Hey Alia turn on the light"`.
-3. Natural commands: `"Alia, could you switch on my flashlight?"`, `"How much battery do I have left?"`, `"Can you open WhatsApp for me?"`.
-4. Contact disambiguation & alias memory: `"When I say Chris, I mean Christopher"`, `"Call Joseph"` (verify ambiguous prompt appears and never auto-dials blindly).
-5. Mic recovery: place/receive a normal phone call and verify Alia resumes wake listening afterward.
-6. Reboot persistence: restart the phone and verify the foreground notification resumes automatically.
+3. Natural commands: `"Alia, could you switch on my flashlight?"`, `"How much battery do I have left?"`, `"Can you open WhatsApp for me?"`, `"Close app"`, `"Go home"`.
+4. Misheard app names & nicknames: `"When I say chats, open WhatsApp"`, `"Open what's up"`, `"Open TikTok"`.
+5. Contact disambiguation & alias memory: `"When I say Chris, I mean Christopher"`, `"Call Joseph"` (verify ambiguous prompt appears and never auto-dials blindly).
+6. Mic recovery: place/receive a normal phone call and verify Alia resumes wake listening afterward.
+7. Reboot persistence: restart the phone and verify the foreground notification resumes automatically.

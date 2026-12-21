@@ -40,10 +40,15 @@ enum class RecognitionEngineMode(
     val label: String,
     val description: String
 ) {
+    AUTO_OFFLINE(
+        "auto_offline",
+        "Auto Offline (On-Device → Vosk)",
+        "Uses Android On-Device (API 31+) when available, else Vosk Grammar + Open Retry"
+    ),
     VOSK_GRAMMAR(
         "vosk_grammar",
-        "Vosk Offline (Grammar + Fallback)",
-        "Constrains decoding to everyday commands & contacts for higher accuracy"
+        "Vosk Offline (Grammar + Open Retry)",
+        "Constrains decoding to commands, apps & contacts; retries open vocab on misses"
     ),
     VOSK_OPEN(
         "vosk_open",
@@ -58,13 +63,19 @@ enum class RecognitionEngineMode(
 
     companion object {
         fun fromId(id: String?): RecognitionEngineMode =
-            entries.firstOrNull { it.id == id } ?: VOSK_GRAMMAR
+            entries.firstOrNull { it.id == id } ?: AUTO_OFFLINE
     }
 }
 
 data class ContactAlias(
     val spokenAlias: String,
     val targetContactName: String
+)
+
+data class AppAlias(
+    val spokenAlias: String,
+    val targetAppName: String,
+    val packageName: String = ""
 )
 
 object AliaSettingsStore {
@@ -74,6 +85,7 @@ object AliaSettingsStore {
     private const val KEY_ENGINE_MODE = "recognition_engine_mode"
     private const val KEY_TEXT_DEBUG_LOG = "text_debug_logging_enabled"
     private const val KEY_CONTACT_ALIASES = "contact_aliases_json"
+    private const val KEY_APP_ALIASES = "app_aliases_json"
     private const val KEY_STOPPED_BY_SWIPE = "stopped_by_notification_swipe"
     private const val DEBUG_LOG_FILE = "alia_voice_debug.txt"
     private const val MAX_LOG_BYTES = 64 * 1024L
@@ -108,7 +120,7 @@ object AliaSettingsStore {
     }
 
     fun getEngineMode(context: Context): RecognitionEngineMode =
-        RecognitionEngineMode.fromId(prefs(context).getString(KEY_ENGINE_MODE, RecognitionEngineMode.VOSK_GRAMMAR.id))
+        RecognitionEngineMode.fromId(prefs(context).getString(KEY_ENGINE_MODE, RecognitionEngineMode.AUTO_OFFLINE.id))
 
     fun setEngineMode(context: Context, mode: RecognitionEngineMode) {
         prefs(context).edit().putString(KEY_ENGINE_MODE, mode.id).apply()
@@ -180,6 +192,68 @@ object AliaSettingsStore {
             )
         }
         prefs(context).edit().putString(KEY_CONTACT_ALIASES, arr.toString()).apply()
+    }
+
+    fun getAppAliases(context: Context): List<AppAlias> {
+        val raw = prefs(context).getString(KEY_APP_ALIASES, null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            buildList {
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val alias = obj.optString("alias").trim()
+                    val target = obj.optString("target").trim()
+                    val pkg = obj.optString("packageName").trim()
+                    if (alias.isNotEmpty() && target.isNotEmpty()) {
+                        add(AppAlias(alias, target, pkg))
+                    }
+                }
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    fun saveAppAlias(
+        context: Context,
+        spokenAlias: String,
+        targetAppName: String,
+        packageName: String = ""
+    ) {
+        val cleanAlias = spokenAlias.trim()
+        val cleanTarget = targetAppName.trim()
+        if (cleanAlias.isEmpty() || cleanTarget.isEmpty()) return
+
+        val updated = getAppAliases(context)
+            .filterNot { it.spokenAlias.equals(cleanAlias, ignoreCase = true) }
+            .toMutableList()
+        updated.add(AppAlias(cleanAlias, cleanTarget, packageName.trim()))
+
+        val arr = JSONArray()
+        for (item in updated) {
+            arr.put(
+                JSONObject().apply {
+                    put("alias", item.spokenAlias)
+                    put("target", item.targetAppName)
+                    put("packageName", item.packageName)
+                }
+            )
+        }
+        prefs(context).edit().putString(KEY_APP_ALIASES, arr.toString()).apply()
+    }
+
+    fun removeAppAlias(context: Context, spokenAlias: String) {
+        val updated = getAppAliases(context)
+            .filterNot { it.spokenAlias.equals(spokenAlias.trim(), ignoreCase = true) }
+        val arr = JSONArray()
+        for (item in updated) {
+            arr.put(
+                JSONObject().apply {
+                    put("alias", item.spokenAlias)
+                    put("target", item.targetAppName)
+                    put("packageName", item.packageName)
+                }
+            )
+        }
+        prefs(context).edit().putString(KEY_APP_ALIASES, arr.toString()).apply()
     }
 
     /**
@@ -1008,11 +1082,38 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
         CommandSession(recognizer, onPartialText)
     }
 
+    suspend fun decodePcmOpenVocab(pcm: ShortArray): List<RecognitionCandidate> = withContext(Dispatchers.IO) {
+        if (pcm.isEmpty()) return@withContext emptyList()
+        val model = ensureModelLoaded() ?: return@withContext emptyList()
+        val recognizer = runCatching {
+            Recognizer(model, 16000.0f).apply {
+                runCatching { setMaxAlternatives(5) }
+            }
+        }.getOrNull() ?: return@withContext emptyList()
+
+        val retrySession = CommandSession(recognizer) {}
+        try {
+            var offset = 0
+            val sliceSize = 800
+            while (offset < pcm.size) {
+                val len = minOf(sliceSize, pcm.size - offset)
+                val slice = pcm.copyOfRange(offset, offset + len)
+                retrySession.acceptAudio(slice, slice.size, recordPcm = false)
+                offset += len
+            }
+            runCatching { retrySession.finishAndGetCandidates() }.getOrDefault(emptyList())
+        } finally {
+            retrySession.close()
+        }
+    }
+
     inner class CommandSession(
         private val recognizer: Recognizer,
         private val onPartialText: (String) -> Unit
     ) {
         private val segmentAltSets = mutableListOf<List<RecognitionCandidate>>()
+        private val capturedChunks = mutableListOf<ShortArray>()
+        private var capturedSamplesTotal = 0
         private var lastPartial: String = ""
         private var lastCombinedText: String = ""
         private var lastSpeechActivityMs: Long = 0L
@@ -1020,8 +1121,24 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
         @Volatile
         private var closed = false
 
-        fun acceptAudio(samples: ShortArray, len: Int) {
+        fun getCapturedPcm(): ShortArray {
+            if (capturedSamplesTotal <= 0) return ShortArray(0)
+            val out = ShortArray(capturedSamplesTotal)
+            var pos = 0
+            for (chunk in capturedChunks) {
+                System.arraycopy(chunk, 0, out, pos, chunk.size)
+                pos += chunk.size
+            }
+            return out
+        }
+
+        fun acceptAudio(samples: ShortArray, len: Int, recordPcm: Boolean = true) {
             if (closed || len <= 0) return
+            if (recordPcm && capturedSamplesTotal < MAX_CAPTURED_SAMPLES) {
+                val copyLen = minOf(len, MAX_CAPTURED_SAMPLES - capturedSamplesTotal)
+                capturedChunks.add(samples.copyOf(copyLen))
+                capturedSamplesTotal += copyLen
+            }
             val isSegmentEnd = recognizer.acceptWaveForm(samples, len)
             val now = System.currentTimeMillis()
             if (isSegmentEnd) {
@@ -1217,7 +1334,11 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
             "yes", "no", "cancel", "stop", "first one", "second one", "third one",
             "mobile", "work", "home", "other",
             "open", "launch", "start", "take a photo", "selfie",
-            "whatsapp", "youtube", "telegram", "chrome", "camera", "messages", "sms",
+            "close", "close app", "close this app", "exit", "exit app", "minimize", "go home", "home screen",
+            "whatsapp", "what's up", "what app", "whats app", "what stop", "watts app",
+            "youtube", "you tube", "telegram", "tele gram", "tiktok", "tick tock", "tik tok",
+            "facebook", "face book", "instagram", "insta gram", "chats",
+            "chrome", "camera", "messages", "sms",
             "calculator", "gallery", "photos", "music", "clock", "settings", "wifi", "bluetooth", "dialer",
             "what is", "plus", "minus", "times", "multiplied by", "divided by", "over",
             "hi", "hello", "good morning", "good afternoon", "good evening", "how are you", "thank you", "help",
@@ -1229,7 +1350,7 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
         )
         phrases.addAll(baseGrammarWords)
 
-        // Inject locally saved nickname aliases
+        // Inject locally saved contact nickname aliases
         for (alias in AliaSettingsStore.getAliases(context)) {
             alias.spokenAlias.lowercase(Locale.US).split(Regex("\\\\s+")).forEach { tok ->
                 val clean = tok.replace(Regex("[^a-z']"), "")
@@ -1239,6 +1360,23 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
                 val clean = tok.replace(Regex("[^a-z']"), "")
                 if (clean.length >= 2) phrases.add(clean)
             }
+        }
+
+        // Inject locally saved app nickname aliases
+        for (appAlias in AliaSettingsStore.getAppAliases(context)) {
+            appAlias.spokenAlias.lowercase(Locale.US).split(Regex("\\\\s+")).forEach { tok ->
+                val clean = tok.replace(Regex("[^a-z']"), "")
+                if (clean.length >= 2) phrases.add(clean)
+            }
+            appAlias.targetAppName.lowercase(Locale.US).split(Regex("\\\\s+")).forEach { tok ->
+                val clean = tok.replace(Regex("[^a-z']"), "")
+                if (clean.length >= 2) phrases.add(clean)
+            }
+        }
+
+        // Inject cached launchable installed app name tokens discovered via <queries>
+        for (token in com.alia.assistant.intent.InstalledAppResolver.getCachedGrammarTokens(context, maxTokens = 160)) {
+            phrases.add(token)
         }
 
         // Inject local device contact tokens ONLY when READ_CONTACTS is already granted (zero network)
@@ -1282,10 +1420,11 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
         private const val SILENCE_GRACE_MS = 1100L
         private const val UNFINISHED_GRACE_MS = 2100L
         private const val MAX_SILENT_SAFETY_MS = 10_000L
+        private const val MAX_CAPTURED_SAMPLES = 160_000
         private const val MIN_CONFIDENCE_THRESHOLD = 0.20f
 
         private val TRAILING_INCOMPLETE_ENDINGS = listOf(
-            "call", "dial", "phone", "ring", "open", "launch",
+            "call", "dial", "phone", "ring", "open", "launch", "start", "close",
             "set timer", "timer for", "set alarm", "alarm for", "wake me up at",
             "for", "at", "to", "i mean", "plus", "minus", "times", "divided by"
         )

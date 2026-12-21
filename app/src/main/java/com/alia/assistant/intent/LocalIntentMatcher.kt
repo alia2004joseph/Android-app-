@@ -58,9 +58,12 @@ sealed class ParsedIntent(val intentLabel: String) {
     data class Timer(val seconds: Int, val label: String) : ParsedIntent("set_timer")
     data class MathQuery(val expression: String, val formattedAnswer: String) : ParsedIntent("offline_math")
     data class TeachAlias(val spokenAlias: String, val targetName: String) : ParsedIntent("teach_contact_alias")
+    data class TeachAppAlias(val spokenAlias: String, val targetAppName: String) : ParsedIntent("teach_app_alias")
     data class CallContact(val query: String) : ParsedIntent("call_contact")
     data class SetAlarm(val hour24: Int, val minute: Int, val timeLabel: String) : ParsedIntent("set_alarm")
     data class OpenApp(val target: AppTarget) : ParsedIntent("open_${target.name.lowercase()}")
+    data class OpenAppQuery(val query: String) : ParsedIntent("open_app")
+    data object CloseApp : ParsedIntent("close_app")
     data class Greeting(val reply: String) : ParsedIntent("greeting")
     data class Unknown(val cleanedText: String) : ParsedIntent("unknown")
 }
@@ -77,7 +80,8 @@ object LocalIntentMatcher {
         val displayName: String,
         val phoneLabel: String,
         val maskedNumber: String,
-        val rawNumber: String
+        val rawNumber: String,
+        val packageName: String? = null
     )
 
     data class ExecutionReport(
@@ -123,7 +127,20 @@ object LocalIntentMatcher {
 
         val lower = cleaned.lowercase(Locale.US)
 
-        // 0. Local nickname teaching ("When I say Chris, I mean Christopher")
+        // 0a. Local app nickname teaching ("When I say chats, open WhatsApp")
+        val appAliasMatch = Regex(
+            """^(?:when(?:ever)?\s+i\s+say|if\s+i\s+say)\s+(.+?)\s*,?\s*(?:open|launch|start)\s+(.+)$""",
+            RegexOption.IGNORE_CASE
+        ).find(cleaned)
+        if (appAliasMatch != null) {
+            val alias = appAliasMatch.groupValues[1].trim().trim('"', '\'')
+            val targetApp = appAliasMatch.groupValues[2].trim().trim('"', '\'')
+            if (alias.isNotEmpty() && targetApp.isNotEmpty()) {
+                return ParsedIntent.TeachAppAlias(alias, targetApp)
+            }
+        }
+
+        // 0b. Local contact nickname teaching ("When I say Chris, I mean Christopher")
         val aliasMatch = Regex(
             """^(?:when(?:ever)?\s+i\s+say|if\s+i\s+say)\s+(.+?)\s*,?\s*(?:i\s+mean|call|that\s+means|use)\s+(.+)$""",
             RegexOption.IGNORE_CASE
@@ -136,9 +153,22 @@ object LocalIntentMatcher {
             }
         }
 
-        // 1. Lights / Flashlight / Torch (including natural phrases like "I need some light")
+        // 0c. Close app / Go Home (checked BEFORE flashlight "close" rules so "close app" never turns off torch)
         val mentionsLight = Regex("""\b(light|lights|flashlight|flashlights|torch|lamp)\b""").containsMatchIn(lower) ||
             lower.contains("flash light")
+        val isCloseAppPhrase = !mentionsLight && (
+            Regex("""^(?:go\s+home|go\s+to\s+home|go\s+to\s+(?:the\s+)?home\s+screen|home\s+screen|back\s+to\s+home|take\s+me\s+home|home)$""").containsMatchIn(lower) ||
+            Regex("""^(?:close|exit|minimize|minimise|leave|quit|dismiss|shut\s+down)\s+(?:this\s+|the\s+|current\s+|my\s+)?(?:app|application|screen|window|.+)$""").containsMatchIn(lower) ||
+            lower == "exit" ||
+            lower == "minimize" ||
+            lower == "minimise" ||
+            lower == "close"
+        )
+        if (isCloseAppPhrase) {
+            return ParsedIntent.CloseApp
+        }
+
+        // 1. Lights / Flashlight / Torch (including natural phrases like "I need some light")
         val wantsOn = Regex("""\b(turn on|switch on|put on|on|enable|open|need|want|give|shine)\b""").containsMatchIn(lower)
         val wantsOff = Regex("""\b(turn off|turn of|switch off|switch of|put off|shut off|off|of|disable|kill|close|stop)\b""").containsMatchIn(lower)
 
@@ -223,22 +253,53 @@ object LocalIntentMatcher {
             return ParsedIntent.SetAlarm(hour24, minute, label)
         }
 
-        // 8. Apps & Quick Settings
-        if (lower.contains("whatsapp business")) return ParsedIntent.OpenApp(AppTarget.WHATSAPP_BUSINESS)
-        if (lower.contains("whatsapp")) return ParsedIntent.OpenApp(AppTarget.WHATSAPP)
-        if (lower.contains("youtube")) return ParsedIntent.OpenApp(AppTarget.YOUTUBE)
-        if (lower.contains("telegram")) return ParsedIntent.OpenApp(AppTarget.TELEGRAM)
-        if (lower.contains("chrome") || lower.contains("browser")) return ParsedIntent.OpenApp(AppTarget.CHROME)
-        if (lower.contains("camera") || lower.contains("take a photo") || lower.contains("selfie")) return ParsedIntent.OpenApp(AppTarget.CAMERA)
-        if (lower.contains("message") || lower.contains("sms") || lower.contains("texts")) return ParsedIntent.OpenApp(AppTarget.MESSAGES)
-        if (lower.contains("calculator")) return ParsedIntent.OpenApp(AppTarget.CALCULATOR)
-        if (lower.contains("gallery") || lower.contains("photos")) return ParsedIntent.OpenApp(AppTarget.GALLERY)
-        if (lower.contains("music")) return ParsedIntent.OpenApp(AppTarget.MUSIC)
-        if (lower.contains("wifi") || lower.contains("wi-fi")) return ParsedIntent.OpenApp(AppTarget.WIFI)
-        if (lower.contains("bluetooth")) return ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
-        if (lower.contains("settings")) return ParsedIntent.OpenApp(AppTarget.SETTINGS)
-        if (lower.contains("clock")) return ParsedIntent.OpenApp(AppTarget.CLOCK)
-        if (lower == "phone" || lower.contains("open phone") || lower.contains("dialer")) return ParsedIntent.OpenApp(AppTarget.PHONE)
+        // 8. System Shortcuts & Dynamic Installed Apps
+        if (lower.contains("take a photo") || lower.contains("selfie")) return ParsedIntent.OpenApp(AppTarget.CAMERA)
+        if (lower == "wifi" || lower == "wi-fi" || lower.contains("wifi settings") || lower.contains("wi-fi settings") || lower.contains("open wifi") || lower.contains("open wi-fi")) {
+            return ParsedIntent.OpenApp(AppTarget.WIFI)
+        }
+        if (lower == "bluetooth" || lower.contains("bluetooth settings") || lower.contains("open bluetooth")) {
+            return ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
+        }
+        if (lower == "settings" || lower == "open settings" || lower == "phone settings" || lower == "system settings") {
+            return ParsedIntent.OpenApp(AppTarget.SETTINGS)
+        }
+
+        val openAppMatch = Regex("""^(?:open|launch|start)\s+(?:the\s+|my\s+)?(.+)$""", RegexOption.IGNORE_CASE).find(cleaned)
+        if (openAppMatch != null) {
+            val rawAppQuery = openAppMatch.groupValues[1]
+                .replace(Regex("\\s+(?:please|for me|now)$", RegexOption.IGNORE_CASE), "")
+                .trim()
+            val rawLower = rawAppQuery.lowercase(Locale.US)
+            val appQuery = if (rawLower in InstalledAppResolver.knownBareAppWords()) {
+                rawAppQuery
+            } else {
+                rawAppQuery.replace(Regex("\\s+app$", RegexOption.IGNORE_CASE), "").trim()
+            }
+            if (appQuery.isNotEmpty()) {
+                val aqLower = appQuery.lowercase(Locale.US)
+                return when (aqLower) {
+                    "wifi", "wi-fi" -> ParsedIntent.OpenApp(AppTarget.WIFI)
+                    "bluetooth" -> ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
+                    "settings" -> ParsedIntent.OpenApp(AppTarget.SETTINGS)
+                    "camera" -> ParsedIntent.OpenApp(AppTarget.CAMERA)
+                    "clock", "alarms" -> ParsedIntent.OpenApp(AppTarget.CLOCK)
+                    else -> ParsedIntent.OpenAppQuery(appQuery)
+                }
+            }
+        }
+
+        // Bare known app names & common Vosk mishearings (e.g. "what's up", "WhatsApp", "YouTube")
+        if (lower in InstalledAppResolver.knownBareAppWords()) {
+            return when (lower) {
+                "wifi", "wi-fi" -> ParsedIntent.OpenApp(AppTarget.WIFI)
+                "bluetooth" -> ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
+                "settings" -> ParsedIntent.OpenApp(AppTarget.SETTINGS)
+                "camera" -> ParsedIntent.OpenApp(AppTarget.CAMERA)
+                "clock" -> ParsedIntent.OpenApp(AppTarget.CLOCK)
+                else -> ParsedIntent.OpenAppQuery(cleaned)
+            }
+        }
 
         // 9. Quick offline math
         trySolveOfflineMath(lower)?.let { (expr, ans) ->
@@ -319,6 +380,14 @@ object LocalIntentMatcher {
         return "Calling ${option.displayName} (${option.phoneLabel})"
     }
 
+    fun openClarificationOption(context: Context, option: ClarificationOption): String {
+        val pkg = option.packageName
+        if (!pkg.isNullOrBlank()) {
+            return launchPackage(context, pkg, option.displayName)
+        }
+        return dialClarificationOption(context, option)
+    }
+
     fun resolveClarificationReply(
         spokenReply: String,
         options: List<ClarificationOption>
@@ -328,7 +397,7 @@ object LocalIntentMatcher {
         if (Regex("""\b(no|cancel|stop|never mind|abort|wrong)\b""").containsMatchIn(lower)) {
             return ClarificationSelection.Cancelled
         }
-        if (options.size == 1 && Regex("""\b(yes|yeah|yep|correct|right|confirm|dial)\b""").containsMatchIn(lower)) {
+        if (options.size == 1 && Regex("""\b(yes|yeah|yep|correct|right|confirm|dial|open|launch)\b""").containsMatchIn(lower)) {
             return ClarificationSelection.Selected(options[0])
         }
         if (Regex("""\b(third|3rd|option 3|option three)\b""").containsMatchIn(lower) && options.size >= 3) {
@@ -405,19 +474,109 @@ object LocalIntentMatcher {
                     true
                 )
             }
+            is ParsedIntent.TeachAppAlias -> {
+                val installed = InstalledAppResolver.loadInstalledApps(context)
+                val match = InstalledAppResolver.resolve(parsed.targetAppName, installed)
+                val resolvedPkg = (match as? AppResolution.DirectOpen)?.app?.packageName.orEmpty()
+                val resolvedName = (match as? AppResolution.DirectOpen)?.app?.displayName ?: parsed.targetAppName
+                AliaSettingsStore.saveAppAlias(context, parsed.spokenAlias, resolvedName, resolvedPkg)
+                ExecutionReport(
+                    rawTranscript,
+                    "Saved! Saying \"${parsed.spokenAlias}\" will open $resolvedName.",
+                    parsed.intentLabel,
+                    true
+                )
+            }
+            is ParsedIntent.CloseApp -> {
+                ExecutionReport(rawTranscript, goHome(context), parsed.intentLabel, true)
+            }
             is ParsedIntent.CallContact -> handleCallContact(context, rawTranscript, parsed.query, parsed.intentLabel)
             is ParsedIntent.SetAlarm -> handleSetAlarm(context, rawTranscript, parsed, parsed.intentLabel)
             is ParsedIntent.OpenApp -> {
                 val reply = openAppTarget(context, parsed.target)
                 ExecutionReport(rawTranscript, reply, parsed.intentLabel, true)
             }
+            is ParsedIntent.OpenAppQuery -> handleOpenAppQuery(context, rawTranscript, parsed.query, parsed.intentLabel)
             is ParsedIntent.Greeting -> ExecutionReport(rawTranscript, parsed.reply, parsed.intentLabel, true)
             is ParsedIntent.Unknown -> ExecutionReport(
                 rawTranscript,
-                "Heard \"${parsed.cleanedText}\" — try \"Lights on\", \"Battery level\", \"Set timer for 5 minutes\", or \"Call Mom\".",
+                "Heard \"${parsed.cleanedText}\" — try \"Lights on\", \"Open WhatsApp\", \"Close app\", or \"Call Mom\".",
                 parsed.intentLabel,
                 false
             )
+        }
+    }
+
+    private fun handleOpenAppQuery(
+        context: Context,
+        original: String,
+        appQuery: String,
+        intentLabel: String
+    ): ExecutionReport {
+        val apps = InstalledAppResolver.loadInstalledApps(context)
+        val aliases = AliaSettingsStore.getAppAliases(context)
+        return when (val resolution = InstalledAppResolver.resolve(appQuery, apps, aliases)) {
+            is AppResolution.DirectOpen -> {
+                val reply = launchPackage(context, resolution.app.packageName, resolution.app.displayName)
+                ExecutionReport(original, reply, "open_${resolution.app.displayName.lowercase(Locale.US).replace(Regex("[^a-z0-9]+"), "_")}", true)
+            }
+            is AppResolution.NeedsClarification -> {
+                val options = resolution.candidates.map { cand ->
+                    ClarificationOption(
+                        id = "app_${cand.app.packageName}",
+                        displayName = cand.app.displayName,
+                        phoneLabel = "Installed app",
+                        maskedNumber = cand.app.packageName,
+                        rawNumber = "",
+                        packageName = cand.app.packageName
+                    )
+                }
+                ExecutionReport(
+                    heardText = original,
+                    replyText = resolution.prompt,
+                    intentLabel = "app_clarification",
+                    matchedAction = true,
+                    clarificationPrompt = resolution.prompt,
+                    clarificationOptions = options
+                )
+            }
+            is AppResolution.NoMatch -> {
+                val qLower = appQuery.lowercase(Locale.US)
+                val fallback = when {
+                    qLower.contains("message") || qLower.contains("sms") || qLower.contains("text") ->
+                        openAppTarget(context, AppTarget.MESSAGES)
+                    qLower.contains("calc") -> openAppTarget(context, AppTarget.CALCULATOR)
+                    qLower.contains("gallery") || qLower.contains("photo") -> openAppTarget(context, AppTarget.GALLERY)
+                    qLower.contains("music") -> openAppTarget(context, AppTarget.MUSIC)
+                    qLower.contains("camera") -> openAppTarget(context, AppTarget.CAMERA)
+                    qLower.contains("phone") || qLower.contains("dialer") -> openAppTarget(context, AppTarget.PHONE)
+                    qLower.contains("setting") -> openAppTarget(context, AppTarget.SETTINGS)
+                    else -> null
+                }
+                if (fallback != null) {
+                    ExecutionReport(original, fallback, intentLabel, true)
+                } else {
+                    ExecutionReport(
+                        original,
+                        "I could not find an app matching \"$appQuery\". Try teaching a nickname in Voice settings.",
+                        intentLabel,
+                        false
+                    )
+                }
+            }
+        }
+    }
+
+    private fun goHome(context: Context): String {
+        val homeIntent = Intent(Intent.ACTION_MAIN).apply {
+            addCategory(Intent.CATEGORY_HOME)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        return runCatching {
+            context.startActivity(homeIntent)
+            "Going home"
+        }.getOrElse {
+            "Unable to return to home screen"
         }
     }
 

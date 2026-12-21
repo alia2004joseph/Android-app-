@@ -613,13 +613,13 @@ private fun AssistantScreen(
                                 color = AliaColors.TextPrimary
                             )
                             Text(
-                                text = "\${opt.phoneLabel} · \${opt.maskedNumber}",
+                                text = if (opt.packageName != null) opt.phoneLabel else "\${opt.phoneLabel} · \${opt.maskedNumber}",
                                 fontSize = 12.sp,
                                 color = AliaColors.TextSecondary
                             )
                         }
                         Text(
-                            text = "Call",
+                            text = if (opt.packageName != null) "Open" else "Call",
                             fontSize = 12.sp,
                             fontWeight = FontWeight.SemiBold,
                             color = AliaColors.VioletGlow
@@ -627,7 +627,10 @@ private fun AssistantScreen(
                     }
                 }
                 TextButton(onClick = onCancelClarification) {
-                    Text("Cancel Call", color = AliaColors.TextSecondary)
+                    Text(
+                        if (serviceState.clarificationOptions.any { !it.packageName.isNullOrBlank() }) "Cancel" else "Cancel Call",
+                        color = AliaColors.TextSecondary
+                    )
                 }
             }
         }
@@ -770,7 +773,9 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             "What is 25 plus 17" to "Solves quick everyday math offline",
             "Please call Joseph" to "Uses fuzzy/phonetic matching & asks when uncertain",
             "When I say Chris, I mean Christopher" to "Teaches Alia a local contact nickname",
-            "Can you open WhatsApp for me?" to "Also opens Telegram, Chrome, YouTube, Camera, Messages, Calculator",
+            "Can you open WhatsApp for me?" to "Scans all installed apps with fuzzy/phonetic matching (even 'what's up')",
+            "When I say chats, open WhatsApp" to "Teaches Alia a custom spoken nickname for any app",
+            "Close app" to "Also works with go home, exit, minimize, or close WhatsApp (no extra permission)",
             "Set alarm for 6:30 AM" to "Also understands wake me up at 7 or spoken times"
         )
     }
@@ -994,6 +999,9 @@ fun DiagnosticsScreen(
     var aliases by remember { mutableStateOf(AliaSettingsStore.getAliases(context)) }
     var newAliasInput by remember { mutableStateOf("") }
     var newTargetInput by remember { mutableStateOf("") }
+    var appAliases by remember { mutableStateOf(AliaSettingsStore.getAppAliases(context)) }
+    var newAppAliasInput by remember { mutableStateOf("") }
+    var newAppTargetInput by remember { mutableStateOf("") }
 
     val onDeviceAvailable = remember { AndroidOnDeviceSpeechEngine().isAvailable(context) }
 
@@ -1275,6 +1283,81 @@ fun DiagnosticsScreen(
                             Icon(
                                 Icons.Rounded.Delete,
                                 contentDescription = "Remove alias",
+                                tint = AliaColors.TextSecondary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // 5b. Local App Nicknames / Spoken Shortcuts
+        DiagnosticCard(title = "App Nicknames & Shortcuts") {
+            Text(
+                text = "Map misheard or custom names to any app (or say: \\"When I say chats, open WhatsApp\\").",
+                fontSize = 12.sp,
+                color = AliaColors.TextSecondary
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = newAppAliasInput,
+                    onValueChange = { newAppAliasInput = it },
+                    label = { Text("When I say", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = newAppTargetInput,
+                    onValueChange = { newAppTargetInput = it },
+                    label = { Text("App name", fontSize = 11.sp) },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            Button(
+                onClick = {
+                    if (newAppAliasInput.isNotBlank() && newAppTargetInput.isNotBlank()) {
+                        AliaSettingsStore.saveAppAlias(context, newAppAliasInput, newAppTargetInput)
+                        appAliases = AliaSettingsStore.getAppAliases(context)
+                        newAppAliasInput = ""
+                        newAppTargetInput = ""
+                    }
+                },
+                colors = ButtonDefaults.buttonColors(containerColor = AliaColors.VioletAccent)
+            ) {
+                Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(modifier = Modifier.width(6.dp))
+                Text("Save App Nickname")
+            }
+
+            if (appAliases.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(6.dp))
+                appAliases.forEach { item ->
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 2.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "\\"\${item.spokenAlias}\\" → \${item.targetAppName}",
+                            fontSize = 13.sp,
+                            color = AliaColors.TextPrimary
+                        )
+                        IconButton(onClick = {
+                            AliaSettingsStore.removeAppAlias(context, item.spokenAlias)
+                            appAliases = AliaSettingsStore.getAppAliases(context)
+                        }) {
+                            Icon(
+                                Icons.Rounded.Delete,
+                                contentDescription = "Remove app alias",
                                 tint = AliaColors.TextSecondary,
                                 modifier = Modifier.size(18.dp)
                             )
@@ -1872,11 +1955,76 @@ class ContactResolverTest {
 `,
   },
   {
+    path: 'app/src/test/java/com/alia/assistant/intent/InstalledAppResolverTest.kt',
+    name: 'InstalledAppResolverTest.kt',
+    category: 'kotlin',
+    language: 'kotlin',
+    summary: 'JVM unit tests for phonetic app mishearing aliases (WhatsApp), custom app nicknames, fuzzy matches, close ties, and no-match safety.',
+    content: `package com.alia.assistant.intent
+
+import com.alia.assistant.voice.AppAlias
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class InstalledAppResolverTest {
+
+    private val sampleApps = listOf(
+        InstalledAppEntry("com.whatsapp", "WhatsApp"),
+        InstalledAppEntry("com.whatsapp.w4b", "WhatsApp Business"),
+        InstalledAppEntry("com.google.android.youtube", "YouTube"),
+        InstalledAppEntry("org.telegram.messenger", "Telegram"),
+        InstalledAppEntry("com.zhiliaoapp.musically", "TikTok"),
+        InstalledAppEntry("com.mtn.momo", "MTN MoMo"),
+        InstalledAppEntry("com.mtn.uganda", "MTN Uganda")
+    )
+
+    @Test
+    fun misheardWhatsAppPhrasesResolveDirectlyToWhatsApp() {
+        listOf("what's up", "what app", "whats app", "what stop", "watts app").forEach { spoken ->
+            val res = InstalledAppResolver.resolve(spoken, sampleApps)
+            assertTrue("Expected DirectOpen for '$spoken' but got $res", res is AppResolution.DirectOpen)
+            assertEquals("com.whatsapp", (res as AppResolution.DirectOpen).app.packageName)
+        }
+    }
+
+    @Test
+    fun whatsAppBusinessOpensBusinessApp() {
+        val res = InstalledAppResolver.resolve("whatsapp business", sampleApps)
+        assertTrue(res is AppResolution.DirectOpen)
+        assertEquals("com.whatsapp.w4b", (res as AppResolution.DirectOpen).app.packageName)
+    }
+
+    @Test
+    fun customAppAliasOverridesAndResolvesDirectly() {
+        val aliases = listOf(AppAlias("chats", "WhatsApp", "com.whatsapp"))
+        val res = InstalledAppResolver.resolve("chats", sampleApps, aliases)
+        assertTrue(res is AppResolution.DirectOpen)
+        assertEquals("WhatsApp", (res as AppResolution.DirectOpen).app.displayName)
+    }
+
+    @Test
+    fun ambiguousPrefixTriggersClarificationInsteadOfGuessing() {
+        val res = InstalledAppResolver.resolve("mtn", sampleApps)
+        assertTrue(res is AppResolution.NeedsClarification)
+        val clar = res as AppResolution.NeedsClarification
+        assertEquals(2, clar.candidates.size)
+    }
+
+    @Test
+    fun unknownAppReturnsNoMatch() {
+        val res = InstalledAppResolver.resolve("banana spacecraft", sampleApps)
+        assertTrue(res is AppResolution.NoMatch)
+    }
+}
+`,
+  },
+  {
     path: 'app/src/test/java/com/alia/assistant/intent/LocalIntentMatcherTest.kt',
     name: 'LocalIntentMatcherTest.kt',
     category: 'kotlin',
     language: 'kotlin',
-    summary: 'JVM unit tests verifying natural everyday commands, alias teaching, math, timers, alarms, and clarification replies.',
+    summary: 'JVM unit tests verifying natural everyday commands, close-app safety, app/contact alias teaching, math, timers, alarms, and clarification replies.',
     content: `package com.alia.assistant.intent
 
 import org.junit.Assert.assertEquals
@@ -1895,24 +2043,46 @@ class LocalIntentMatcherTest {
 
         val i3 = LocalIntentMatcher.parseIntent("Hey Alia turn off the torch")
         assertEquals(ParsedIntent.Flashlight(false), i3)
+
+        val i4 = LocalIntentMatcher.parseIntent("close the light")
+        assertEquals(ParsedIntent.Flashlight(false), i4)
+    }
+
+    @Test
+    fun closeAppAndGoHomeDoNotCollideWithFlashlight() {
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("close app"))
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("close this app"))
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("close WhatsApp"))
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("go home"))
+        assertEquals(ParsedIntent.CloseApp, LocalIntentMatcher.parseIntent("minimize"))
     }
 
     @Test
     fun naturalBatteryAndAppVariationsWork() {
         assertTrue(LocalIntentMatcher.parseIntent("How much battery do I have left?") is ParsedIntent.Battery)
         val app = LocalIntentMatcher.parseIntent("Can you open WhatsApp for me?")
-        assertTrue(app is ParsedIntent.OpenApp && app.target == AppTarget.WHATSAPP)
+        assertTrue(app is ParsedIntent.OpenAppQuery && app.query.equals("WhatsApp", ignoreCase = true))
+        val misheard = LocalIntentMatcher.parseIntent("open what's up")
+        assertTrue(misheard is ParsedIntent.OpenAppQuery && misheard.query.equals("what's up", ignoreCase = true))
+        val bare = LocalIntentMatcher.parseIntent("what's up")
+        assertTrue(bare is ParsedIntent.OpenAppQuery)
         val tg = LocalIntentMatcher.parseIntent("Please open Telegram")
-        assertTrue(tg is ParsedIntent.OpenApp && tg.target == AppTarget.TELEGRAM)
+        assertTrue(tg is ParsedIntent.OpenAppQuery && tg.query.equals("Telegram", ignoreCase = true))
     }
 
     @Test
-    fun aliasTeachingExtractsSpokenAndTargetNames() {
+    fun aliasTeachingExtractsContactAndAppAliases() {
         val res = LocalIntentMatcher.parseIntent("When I say Chris, I mean Christopher")
         assertTrue(res is ParsedIntent.TeachAlias)
         val alias = res as ParsedIntent.TeachAlias
         assertEquals("Chris", alias.spokenAlias)
         assertEquals("Christopher", alias.targetName)
+
+        val appRes = LocalIntentMatcher.parseIntent("When I say chats, open WhatsApp")
+        assertTrue(appRes is ParsedIntent.TeachAppAlias)
+        val appAlias = appRes as ParsedIntent.TeachAppAlias
+        assertEquals("chats", appAlias.spokenAlias)
+        assertEquals("WhatsApp", appAlias.targetAppName)
     }
 
     @Test

@@ -14,9 +14,12 @@ import {
   matchLocalIntent,
   OFFLINE_CONTACTS,
   resolveClarificationText,
+  resolveLocalApp,
+  SIMULATED_INSTALLED_APPS,
 } from './data/localIntentMatcher';
 import {
   AlarmRecord,
+  AppAlias,
   BatteryChecklistState,
   BatteryStepKey,
   ClarificationOption,
@@ -40,6 +43,7 @@ interface PersistedState {
   sensitivityPreset: WakeSensitivityPreset;
   engineMode: RecognitionEngineMode;
   aliases: ContactAlias[];
+  appAliases: AppAlias[];
 }
 
 const DEFAULT_PERSISTED: PersistedState = {
@@ -59,8 +63,9 @@ const DEFAULT_PERSISTED: PersistedState = {
   alarms: [],
   flashlightOn: false,
   sensitivityPreset: 'balanced',
-  engineMode: 'vosk_grammar',
+  engineMode: 'auto_offline',
   aliases: [],
+  appAliases: [],
 };
 
 function loadPersistedState(): PersistedState {
@@ -74,8 +79,9 @@ function loadPersistedState(): PersistedState {
       alarms: Array.isArray(parsed.alarms) ? parsed.alarms : [],
       flashlightOn: Boolean(parsed.flashlightOn),
       sensitivityPreset: parsed.sensitivityPreset ?? 'balanced',
-      engineMode: parsed.engineMode ?? 'vosk_grammar',
+      engineMode: parsed.engineMode ?? 'auto_offline',
       aliases: Array.isArray(parsed.aliases) ? parsed.aliases : [],
+      appAliases: Array.isArray(parsed.appAliases) ? parsed.appAliases : [],
     };
   } catch {
     return DEFAULT_PERSISTED;
@@ -96,6 +102,7 @@ export default function App() {
   );
   const [engineMode, setEngineMode] = useState<RecognitionEngineMode>(initial.engineMode);
   const [aliases, setAliases] = useState<ContactAlias[]>(initial.aliases);
+  const [appAliases, setAppAliases] = useState<AppAlias[]>(initial.appAliases);
 
   const [phase, setPhase] = useState<ListeningPhase>(
     initial.permissions.recordAudio ? 'wake_listening' : 'needs_mic_permission',
@@ -142,12 +149,22 @@ export default function App() {
         sensitivityPreset,
         engineMode,
         aliases,
+        appAliases,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(payload));
     } catch {
       // Storage unavailable
     }
-  }, [permissions, batteryChecklist, alarms, flashlightOn, sensitivityPreset, engineMode, aliases]);
+  }, [
+    permissions,
+    batteryChecklist,
+    alarms,
+    flashlightOn,
+    sensitivityPreset,
+    engineMode,
+    aliases,
+    appAliases,
+  ]);
 
   useEffect(() => {
     return () => {
@@ -260,8 +277,36 @@ export default function App() {
     );
   }, []);
 
+  const handleSaveAppAlias = useCallback((spokenAlias: string, targetAppName: string) => {
+    const resolved = resolveLocalApp(targetAppName, SIMULATED_INSTALLED_APPS);
+    const pkg = resolved.kind === 'direct' ? resolved.app.packageName : undefined;
+    const display = resolved.kind === 'direct' ? resolved.app.displayName : targetAppName;
+    setAppAliases((prev) => [
+      ...prev.filter((a) => a.spokenAlias.toLowerCase() !== spokenAlias.toLowerCase()),
+      { spokenAlias, targetAppName: display, packageName: pkg },
+    ]);
+  }, []);
+
+  const handleRemoveAppAlias = useCallback((spokenAlias: string) => {
+    setAppAliases((prev) =>
+      prev.filter((a) => a.spokenAlias.toLowerCase() !== spokenAlias.toLowerCase()),
+    );
+  }, []);
+
   const handleSelectClarification = useCallback(
     (opt: ClarificationOption) => {
+      if (opt.packageName) {
+        const msg = `Opening ${opt.displayName}`;
+        setClarificationPrompt('');
+        setClarificationOptions([]);
+        setSelectedIntentLabel('app_clarified');
+        setLastHeard(`Selected ${opt.displayName}`);
+        setLastResponse(msg);
+        setActiveAppPreview({ name: opt.displayName, packageName: opt.packageName });
+        setPhase(notificationPresent ? 'wake_listening' : 'paused');
+        appendLog(opt.displayName, msg, 'app_clarification', 'app_clarified');
+        return;
+      }
       const msg = `Calling ${opt.displayName} (${opt.phoneLabel})`;
       setClarificationPrompt('');
       setClarificationOptions([]);
@@ -276,12 +321,13 @@ export default function App() {
   );
 
   const handleCancelClarification = useCallback(() => {
+    const isApp = clarificationOptions.some((o) => Boolean(o.packageName));
     setClarificationPrompt('');
     setClarificationOptions([]);
-    setSelectedIntentLabel('call_cancelled');
-    setLastResponse('Call cancelled.');
+    setSelectedIntentLabel(isApp ? 'app_cancelled' : 'call_cancelled');
+    setLastResponse(isApp ? 'Cancelled.' : 'Call cancelled.');
     setPhase(notificationPresent ? 'wake_listening' : 'paused');
-  }, [notificationPresent]);
+  }, [clarificationOptions, notificationPresent]);
 
   const executeMatchedCommand = useCallback(
     (phrase: string, currentPermissions: PermissionsState) => {
@@ -302,7 +348,13 @@ export default function App() {
 
       setClarificationPrompt('');
       setClarificationOptions([]);
-      const intent = matchLocalIntent(phrase, OFFLINE_CONTACTS, aliases);
+      const intent = matchLocalIntent(
+        phrase,
+        OFFLINE_CONTACTS,
+        aliases,
+        appAliases,
+        SIMULATED_INSTALLED_APPS,
+      );
       setSelectedIntentLabel(intent.intentLabel);
 
       switch (intent.kind) {
@@ -389,6 +441,25 @@ export default function App() {
           break;
         }
 
+        case 'teach_app_alias': {
+          handleSaveAppAlias(intent.spokenAlias, intent.targetAppName);
+          const msg = `Saved! Saying "${intent.spokenAlias}" will open ${intent.targetAppName}.`;
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'teach_app_alias', intent.intentLabel);
+          break;
+        }
+
+        case 'close_app': {
+          setActiveAppPreview(null);
+          setActiveCallPreview(null);
+          const msg = 'Going home';
+          setLastResponse(msg);
+          setPhase(notificationPresent ? 'wake_listening' : 'paused');
+          appendLog(phrase, msg, 'close_app', intent.intentLabel);
+          break;
+        }
+
         case 'greeting': {
           setLastResponse(intent.reply);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
@@ -435,11 +506,24 @@ export default function App() {
         }
 
         case 'open_app': {
-          const msg = `Opening ${intent.appName}`;
-          setLastResponse(msg);
-          setActiveAppPreview({ name: intent.appName, packageName: intent.packageName });
-          setPhase(notificationPresent ? 'wake_listening' : 'paused');
-          appendLog(phrase, msg, 'open_app', intent.intentLabel);
+          if (intent.resolution?.kind === 'clarify') {
+            setClarificationPrompt(intent.resolution.prompt);
+            setClarificationOptions(intent.resolution.options);
+            setLastResponse(intent.resolution.prompt);
+            setPhase('needs_clarification');
+            appendLog(phrase, intent.resolution.prompt, 'app_clarification', intent.intentLabel);
+          } else if (intent.resolution?.kind === 'none') {
+            const msg = `I could not find an app matching "${intent.query ?? intent.appName}". Try teaching a nickname in Voice settings.`;
+            setLastResponse(msg);
+            setPhase(notificationPresent ? 'wake_listening' : 'paused');
+            appendLog(phrase, msg, 'unknown', intent.intentLabel);
+          } else {
+            const msg = `Opening ${intent.appName}`;
+            setLastResponse(msg);
+            setActiveAppPreview({ name: intent.appName, packageName: intent.packageName });
+            setPhase(notificationPresent ? 'wake_listening' : 'paused');
+            appendLog(phrase, msg, 'open_app', intent.intentLabel);
+          }
           break;
         }
 
@@ -473,7 +557,7 @@ export default function App() {
         }
 
         case 'unknown': {
-          const msg = `Heard "${intent.rawText}" — try "Lights on", "Battery level", "Set timer for 5 minutes", or "Call Mom".`;
+          const msg = `Heard "${intent.rawText}" — try "Lights on", "Open WhatsApp", "Close app", or "Call Mom".`;
           setLastResponse(msg);
           setPhase(notificationPresent ? 'wake_listening' : 'paused');
           appendLog(phrase, msg, 'unknown', intent.intentLabel);
@@ -483,10 +567,12 @@ export default function App() {
     },
     [
       aliases,
+      appAliases,
       clarificationOptions,
       flashlightOn,
       handleCancelClarification,
       handleSaveAlias,
+      handleSaveAppAlias,
       handleSelectClarification,
       notificationPresent,
     ],
@@ -559,8 +645,9 @@ export default function App() {
     setAlarms([]);
     setFlashlightOn(false);
     setSensitivityPreset('balanced');
-    setEngineMode('vosk_grammar');
+    setEngineMode('auto_offline');
     setAliases([]);
+    setAppAliases([]);
     setNotificationPresent(false);
     setPhase('needs_mic_permission');
     setScreenLocked(false);
@@ -705,6 +792,7 @@ export default function App() {
               sensitivityPreset={sensitivityPreset}
               engineMode={engineMode}
               aliases={aliases}
+              appAliases={appAliases}
               clarificationPrompt={clarificationPrompt}
               clarificationOptions={clarificationOptions}
               wakeHits={wakeHits}
@@ -724,6 +812,8 @@ export default function App() {
               onChangeEngineMode={setEngineMode}
               onSaveAlias={handleSaveAlias}
               onRemoveAlias={handleRemoveAlias}
+              onSaveAppAlias={handleSaveAppAlias}
+              onRemoveAppAlias={handleRemoveAppAlias}
               onSwipeAwayNotification={handleSwipeAwayNotification}
               onResumeService={handleResumeService}
               onToggleScreenLock={() => setScreenLocked((prev) => !prev)}
