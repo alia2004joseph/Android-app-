@@ -2517,12 +2517,12 @@ class LocalIntentMatcherTest {
         val song = LocalIntentMatcher.parseIntent("play Kampala")
         assertTrue(song is ParsedIntent.PlayMusic)
         assertEquals("Kampala", (song as ParsedIntent.PlayMusic).query)
-        assertEquals(null, song.targetApp)
+        assertEquals(null, song.appHint)
 
         val appSong = LocalIntentMatcher.parseIntent("play Eddy Kenzo on Spotify")
         assertTrue(appSong is ParsedIntent.PlayMusic)
         assertEquals("Eddy Kenzo", (appSong as ParsedIntent.PlayMusic).query)
-        assertEquals("spotify", appSong.targetApp)
+        assertEquals("Spotify", appSong.appHint)
 
         assertEquals(ParsedIntent.MusicControl(MusicControlAction.PAUSE), LocalIntentMatcher.parseIntent("pause music"))
         assertEquals(ParsedIntent.MusicControl(MusicControlAction.RESUME), LocalIntentMatcher.parseIntent("resume"))
@@ -2535,8 +2535,8 @@ class LocalIntentMatcherTest {
     fun brightnessCommandsDoNotCollideWithLightsOrVolume() {
         assertEquals(ParsedIntent.Brightness(BrightnessMode.UP), LocalIntentMatcher.parseIntent("brightness up"))
         assertEquals(ParsedIntent.Brightness(BrightnessMode.DOWN), LocalIntentMatcher.parseIntent("dim screen"))
-        assertEquals(ParsedIntent.Brightness(BrightnessMode.MAX), LocalIntentMatcher.parseIntent("max brightness"))
-        assertEquals(ParsedIntent.Brightness(BrightnessMode.SET, 50), LocalIntentMatcher.parseIntent("set brightness to 50 percent"))
+        assertEquals(ParsedIntent.Brightness(BrightnessMode.MAX, 100), LocalIntentMatcher.parseIntent("max brightness"))
+        assertEquals(ParsedIntent.Brightness(BrightnessMode.SET_PERCENT, 50), LocalIntentMatcher.parseIntent("set brightness to 50 percent"))
     }
 }
 `,
