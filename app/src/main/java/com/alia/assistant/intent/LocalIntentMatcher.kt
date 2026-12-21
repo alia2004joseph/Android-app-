@@ -37,6 +37,7 @@ enum class AppTarget(val displayName: String) {
     GALLERY("Gallery"),
     MUSIC("Music"),
     WIFI("Wi-Fi Settings"),
+    MOBILE_DATA("Mobile Data Panel"),
     BLUETOOTH("Bluetooth Settings"),
     SETTINGS("Settings"),
     CLOCK("Clock"),
@@ -160,7 +161,8 @@ object LocalIntentMatcher {
         // 0c. Close app / Go Home (checked BEFORE flashlight "close" rules so "close app" never turns off torch)
         val mentionsLight = Regex("""\b(light|lights|flashlight|flashlights|torch|lamp)\b""").containsMatchIn(lower) ||
             lower.contains("flash light")
-        val isCloseAppPhrase = !mentionsLight && (
+        val mentionsDataControl = Regex("""\b(mobile\s+data|cellular\s+data|data\s+connection|data\s+settings|internet\s+panel|control\s+panel|internet\s+settings|network\s+settings|data)\b""").containsMatchIn(lower)
+        val isCloseAppPhrase = !mentionsLight && !mentionsDataControl && (
             Regex("""^(?:go\s+home|go\s+to\s+home|go\s+to\s+(?:the\s+)?home\s+screen|home\s+screen|back\s+to\s+home|take\s+me\s+home|home)$""").containsMatchIn(lower) ||
             Regex("""^(?:close|exit|minimize|minimise|leave|quit|dismiss|shut\s+down)\s+(?:this\s+|the\s+|current\s+|my\s+)?(?:app|application|screen|window|.+)$""").containsMatchIn(lower) ||
             lower == "exit" ||
@@ -261,6 +263,14 @@ object LocalIntentMatcher {
         if (lower.contains("take a photo") || lower.contains("selfie")) return ParsedIntent.OpenApp(AppTarget.CAMERA)
         if (lower == "wifi" || lower == "wi-fi" || lower.contains("wifi settings") || lower.contains("wi-fi settings") || lower.contains("open wifi") || lower.contains("open wi-fi")) {
             return ParsedIntent.OpenApp(AppTarget.WIFI)
+        }
+        if (
+            mentionsDataControl ||
+            lower == "internet" ||
+            lower == "mobile network" ||
+            lower == "cellular"
+        ) {
+            return ParsedIntent.OpenApp(AppTarget.MOBILE_DATA)
         }
         if (lower == "bluetooth" || lower.contains("bluetooth settings") || lower.contains("open bluetooth")) {
             return ParsedIntent.OpenApp(AppTarget.BLUETOOTH)
@@ -829,11 +839,30 @@ object LocalIntentMatcher {
             AppTarget.GALLERY -> launchCategory(context, Intent.CATEGORY_APP_GALLERY, target.displayName)
             AppTarget.MUSIC -> launchCategory(context, Intent.CATEGORY_APP_MUSIC, target.displayName)
             AppTarget.WIFI -> launchAction(context, Settings.ACTION_WIFI_SETTINGS, target.displayName)
+            AppTarget.MOBILE_DATA -> openInternetPanel(context)
             AppTarget.BLUETOOTH -> launchAction(context, Settings.ACTION_BLUETOOTH_SETTINGS, target.displayName)
             AppTarget.SETTINGS -> launchAction(context, Settings.ACTION_SETTINGS, target.displayName)
             AppTarget.CLOCK -> launchAction(context, AlarmClock.ACTION_SHOW_ALARMS, target.displayName)
             AppTarget.PHONE -> launchAction(context, Intent.ACTION_DIAL, target.displayName)
         }
+    }
+
+    private fun openInternetPanel(context: Context): String {
+        val candidates = buildList {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                add(Settings.Panel.ACTION_INTERNET_CONNECTIVITY to "Opening the Internet & Mobile Data panel so you can tap Data.")
+            }
+            add(Settings.ACTION_DATA_ROAMING_SETTINGS to "Opening Mobile Data settings so you can tap Data.")
+            add(Settings.ACTION_WIRELESS_SETTINGS to "Opening Network settings so you can tap Data.")
+        }
+        for ((action, reply) in candidates) {
+            val intent = Intent(action).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            val started = runCatching { context.startActivity(intent) }.isSuccess
+            if (started) return reply
+        }
+        return "Mobile Data settings unavailable on this phone."
     }
 
     private fun launchPackage(context: Context, pkg: String, label: String): String {

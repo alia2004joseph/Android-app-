@@ -176,6 +176,12 @@ export const SUPPORTED_COMMANDS: CommandDefinition[] = [
     permissionNote: 'No extra permission needed (ACTION_MAIN + CATEGORY_HOME)',
   },
   {
+    id: 'mobile_data_panel',
+    phrase: 'Turn on mobile data',
+    description: 'Opens the Internet & Data control panel so you can tap the toggle ("turn off data", "control panel").',
+    permissionNote: 'No extra permission needed (Settings.Panel)',
+  },
+  {
     id: 'set_alarm',
     phrase: 'Set alarm for 6:30 AM',
     description: 'Also understands "wake me up at 7" or spoken times.',
@@ -884,8 +890,10 @@ export function matchLocalIntent(
 
   // 0c. Close app / Go Home (checked BEFORE flashlight "close" rules)
   const mentionsStrictLight = /\b(light|lights|flashlight|flashlights|torch|lamp)\b/.test(lower) || lower.includes('flash light');
+  const mentionsDataControl = /\b(mobile\s+data|cellular\s+data|data\s+connection|data\s+settings|internet\s+panel|control\s+panel|internet\s+settings|network\s+settings|data)\b/.test(lower);
   const isCloseAppPhrase =
     !mentionsStrictLight &&
+    !mentionsDataControl &&
     (/^(?:go\s+home|go\s+to\s+home|go\s+to\s+(?:the\s+)?home\s+screen|home\s+screen|back\s+to\s+home|take\s+me\s+home|home)$/.test(lower) ||
       /^(?:close|exit|minimize|minimise|leave|quit|dismiss|shut\s+down)\s+(?:this\s+|the\s+|current\s+|my\s+)?(?:app|application|screen|window|.+)$/.test(lower) ||
       lower === 'exit' ||
@@ -1028,6 +1036,14 @@ export function matchLocalIntent(
   }
   if (lower === 'wifi' || lower === 'wi-fi' || lower.includes('wifi settings') || lower.includes('wi-fi settings') || lower.includes('open wifi') || lower.includes('open wi-fi')) {
     return { kind: 'open_app', appName: 'Wi-Fi Settings', packageName: 'android.settings.WIFI_SETTINGS', intentLabel: 'open_wifi' };
+  }
+  if (mentionsDataControl || lower === 'internet' || lower === 'mobile network' || lower === 'cellular') {
+    return {
+      kind: 'open_app',
+      appName: 'Internet & Data Panel',
+      packageName: 'android.settings.panel.action.INTERNET_CONNECTIVITY',
+      intentLabel: 'open_mobile_data_panel',
+    };
   }
   if (lower === 'bluetooth' || lower.includes('bluetooth settings') || lower.includes('open bluetooth')) {
     return { kind: 'open_app', appName: 'Bluetooth Settings', packageName: 'android.settings.BLUETOOTH_SETTINGS', intentLabel: 'open_bluetooth' };

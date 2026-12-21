@@ -31,6 +31,15 @@ class LocalIntentMatcherTest {
     }
 
     @Test
+    fun mobileDataAndControlPanelOpenInternetPanel() {
+        assertEquals(ParsedIntent.OpenApp(AppTarget.MOBILE_DATA), LocalIntentMatcher.parseIntent("turn on mobile data"))
+        assertEquals(ParsedIntent.OpenApp(AppTarget.MOBILE_DATA), LocalIntentMatcher.parseIntent("turn off data connection"))
+        assertEquals(ParsedIntent.OpenApp(AppTarget.MOBILE_DATA), LocalIntentMatcher.parseIntent("close data"))
+        assertEquals(ParsedIntent.OpenApp(AppTarget.MOBILE_DATA), LocalIntentMatcher.parseIntent("open control panel"))
+        assertEquals(ParsedIntent.DateQuery, LocalIntentMatcher.parseIntent("what is the date"))
+    }
+
+    @Test
     fun naturalBatteryAndAppVariationsWork() {
         assertTrue(LocalIntentMatcher.parseIntent("How much battery do I have left?") is ParsedIntent.Battery)
         val app = LocalIntentMatcher.parseIntent("Can you open WhatsApp for me?")

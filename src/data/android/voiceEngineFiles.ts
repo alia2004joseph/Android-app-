@@ -1340,6 +1340,7 @@ class VoskCommandRecognizer(private val context: Context) : CommandRecognitionEn
             "facebook", "face book", "instagram", "insta gram", "chats",
             "chrome", "camera", "messages", "sms",
             "calculator", "gallery", "photos", "music", "clock", "settings", "wifi", "bluetooth", "dialer",
+            "data", "mobile data", "data connection", "cellular", "internet", "network", "control panel", "internet panel",
             "what is", "plus", "minus", "times", "multiplied by", "divided by", "over",
             "hi", "hello", "good morning", "good afternoon", "good evening", "how are you", "thank you", "help",
             "hour", "hours", "minute", "minutes", "second", "seconds", "am", "pm", "o'clock",

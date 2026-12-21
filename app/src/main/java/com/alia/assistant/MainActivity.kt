@@ -766,6 +766,7 @@ private fun CommandsListScreen(onRunTestPhrase: (String) -> Unit) {
             "Can you open WhatsApp for me?" to "Scans all installed apps with fuzzy/phonetic matching (even 'what's up')",
             "When I say chats, open WhatsApp" to "Teaches Alia a custom spoken nickname for any app",
             "Close app" to "Also works with go home, exit, minimize, or close WhatsApp (no extra permission)",
+            "Turn on mobile data" to "Opens Android's Internet & Data control panel so you can tap the toggle (also 'turn off data' or 'control panel')",
             "Set alarm for 6:30 AM" to "Also understands wake me up at 7 or spoken times"
         )
     }
