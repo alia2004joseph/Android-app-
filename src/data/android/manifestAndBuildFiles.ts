@@ -353,6 +353,18 @@ jobs:
         run: |
           set -o pipefail
           gradle testDebugUnitTest assembleDebug --stacktrace --no-daemon 2>&1 | tee build.log || {
+            python3 - <<'PY' || true
+          import glob, xml.etree.ElementTree as ET
+          for path in sorted(glob.glob('app/build/test-results/testDebugUnitTest/TEST-*.xml')):
+              root = ET.parse(path).getroot()
+              for tc in root.findall('testcase'):
+                  fail = tc.find('failure')
+                  if fail is None:
+                      fail = tc.find('error')
+                  if fail is not None:
+                      msg = (fail.attrib.get('message') or fail.text or '').strip().splitlines()[0]
+                      print(f"::error::FAIL {tc.attrib.get('classname')}.{tc.attrib.get('name')}: {msg}")
+          PY
             grep -E "^e: |FAILURE:|What went wrong|Caused by:|Execution failed" -A 3 build.log | head -n 40 | while IFS= read -r line; do
               echo "::error::$line"
             done

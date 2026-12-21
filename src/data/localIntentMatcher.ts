@@ -845,10 +845,11 @@ export function matchLocalIntent(
     return { kind: 'greeting', reply: 'Yes, I am listening.', intentLabel: 'greeting' };
   }
 
-  const cleaned = cleanedWake
+  const strippedPunct = cleanedWake.replace(/[?!.,;:\s]+$/, '').trim() || cleanedWake;
+  const cleaned = strippedPunct
     .replace(/^(could you|can you|would you|will you|please|kindly)\s+/i, '')
     .replace(/\s+(please|for me|right now|now)$/i, '')
-    .trim() || cleanedWake;
+    .trim() || strippedPunct;
 
   const lower = cleaned.toLowerCase();
 

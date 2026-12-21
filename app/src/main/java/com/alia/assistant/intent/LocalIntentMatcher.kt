@@ -118,12 +118,16 @@ object LocalIntentMatcher {
             return ParsedIntent.Greeting("Yes, I am listening.")
         }
 
-        // Strip common conversational politeness wrappers ("could you switch on...", "...for me")
-        val cleaned = cleanedWake
+        // Strip trailing sentence punctuation and conversational politeness wrappers ("could you switch on...", "...for me?")
+        val strippedPunct = cleanedWake
+            .replace(Regex("[?!.,;:\\s]+$"), "")
+            .trim()
+            .ifBlank { cleanedWake }
+        val cleaned = strippedPunct
             .replace(Regex("^(could you|can you|would you|will you|please|kindly)\\s+", RegexOption.IGNORE_CASE), "")
             .replace(Regex("\\s+(please|for me|right now|now)$", RegexOption.IGNORE_CASE), "")
             .trim()
-            .ifBlank { cleanedWake }
+            .ifBlank { strippedPunct }
 
         val lower = cleaned.lowercase(Locale.US)
 
